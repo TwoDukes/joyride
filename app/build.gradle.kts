@@ -3,13 +3,14 @@ plugins { id("com.android.application") }
 android {
     namespace = "inc.fun.joyride"
     compileSdk = 37
+    buildToolsVersion = "37.0.0"
     // F-Droid requires the APK signature block to omit Play dependency metadata.
     dependenciesInfo { includeInApk = false }
     defaultConfig {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 19
+        versionCode = 36
         versionName = "0.1.18"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -23,20 +24,17 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    val releaseStore = providers.environmentVariable("SKYDROID_STORE").orNull
-    if (releaseStore != null) {
-        signingConfigs.create("prototype") {
-            storeFile = file(releaseStore)
-            storePassword = providers.environmentVariable("SKYDROID_PASSWORD").get()
-            keyAlias = "skydroid"
-            keyPassword = storePassword
-        }
-    }
+    // Release signing is managed outside the public project.
     buildTypes {
         release {
-            if (releaseStore != null) signingConfig = signingConfigs.getByName("prototype")
+            applicationIdSuffix = ".diagpersonal"
+            versionNameSuffix = "-diag5.5.7"
+            isDebuggable = false
         }
-        debug { applicationIdSuffix = ".debug" }
+        debug {
+            applicationIdSuffix = ".diagpersonal.dev"
+            versionNameSuffix = "-dev"
+        }
     }
 }
 

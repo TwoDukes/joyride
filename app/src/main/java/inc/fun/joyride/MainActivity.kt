@@ -28,6 +28,11 @@ import androidx.activity.ComponentActivity
 import androidx.browser.auth.AuthTabIntent
 import androidx.browser.customtabs.CustomTabsClient
 import inc.`fun`.joyride.art.*
+import inc.`fun`.joyride.skydive.AnnotationToolbar
+import inc.`fun`.joyride.skydive.SessionHistory
+import inc.`fun`.joyride.skydive.SessionLimit
+import inc.`fun`.joyride.skydive.ModelSpeed
+import inc.`fun`.joyride.skydive.MemoryVault
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
 import kotlinx.coroutines.*
@@ -63,6 +68,11 @@ class MainActivity : ComponentActivity() {
     private var widgetStart = false
     private var offerWidget = false
     private var pendingStart = false
+    private var pendingMinutes = 0
+    private var pendingFastest = 0
+    private var pendingProbe = 0
+    private var pendingHistory = false
+    private val sessions by lazy { SessionHistory(this) }
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
 
@@ -86,6 +96,12 @@ class MainActivity : ComponentActivity() {
         awaitingLogin = state?.getBoolean("awaitingLogin") ?: signing
         accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
         pendingStart = state?.getBoolean("pendingStart") == true
+        if (pendingStart) {
+            pendingMinutes = state?.getInt(SessionLimit.EXTRA) ?: 0
+            pendingFastest = state?.getInt(ModelSpeed.EXTRA) ?: 0
+            pendingHistory = state?.getBoolean("resume_history") == true
+            pendingProbe = state?.getInt("startup_test") ?: 0
+        }
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
         accessDenied = state?.getBoolean("accessDenied") == true
         widgetStart = state?.getBoolean("widgetStart") ?: isWidgetStart(intent)
@@ -109,6 +125,12 @@ class MainActivity : ComponentActivity() {
         out.putBoolean("accessDenied", accessDenied)
         out.putBoolean("widgetStart", widgetStart)
         out.putBoolean("pendingStart", pendingStart)
+        if (pendingStart) {
+            out.putInt(SessionLimit.EXTRA, pendingMinutes)
+            out.putInt(ModelSpeed.EXTRA, pendingFastest)
+            out.putInt("startup_test",pendingProbe)
+            out.putBoolean("resume_history",pendingHistory)
+        }
         out.putLong("controlsDeadline", controlsWait.deadline)
     }
 
@@ -230,7 +252,10 @@ class MainActivity : ComponentActivity() {
                     offerWidget = offerWidget || StartWidget.takeOffer(this, setup)
                 }
                 val status = if (controlsWait.deadline != 0L) getString(R.string.controls_wait) else message
-                view.show(live, pendingStart, status, if (offerWidget) ::addWidget else null)
+                val recent = if (!live && !pendingStart && status.isEmpty()) sessions.read().firstOrNull() else null
+                val showReport = recent != null && !(offerWidget && recent.end == "Stopped manually")
+                view.show(live, pendingStart, if (showReport) "Last session · " + recent?.summary else status,
+                    if (offerWidget) ::addWidget else null, if (showReport) ::sessionHistory else null)
             }
         }
     }
@@ -350,7 +375,7 @@ class MainActivity : ComponentActivity() {
         val resumeStart = pendingStart
         pendingStart = false
         show(Page.HOME)
-        if (resumeStart) startVoice()
+        if (resumeStart) startVoice(pendingMinutes, pendingFastest, pendingProbe, pendingHistory)
     }
 
     private fun addWidget() {
@@ -384,9 +409,144 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun copyReport(text:String) {
+        val clip = ClipData.newPlainText("Joyride session",text)
+        clip.description.extras = android.os.PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE,true)
+        }
+        getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(clip)
+    }
+
+    private fun sessionHistory() {
+        val items = sessions.read()
+        AlertDialog.Builder(this).setTitle("Session history · newest first")
+            .setMessage(items.joinToString("\n\n") { it.details() }.ifEmpty { "No sessions recorded yet" })
+            .setPositiveButton("Close", null)
+            .apply {
+                if (items.isNotEmpty()) {
+                    setNeutralButton("Copy latest") { _, _ -> copyReport(items.first().details()) }
+                    setNegativeButton("Clear") { _, _ -> sessions.clear(); refresh() }
+                }
+            }.show()
+    }
+
+    private fun speedPicker() {
+        val choices = arrayOf("Default · saved session length") +
+            ModelSpeed.caps.map { "Fastest · " + ModelSpeed.capLabel(it) }
+        var seconds = 0
+        AlertDialog.Builder(this).setTitle("Model speed for one session")
+            .setSingleChoiceItems(choices, 0) { _, i -> seconds = ModelSpeed.caps.getOrNull(i-1) ?: 0 }
+            .setPositiveButton("Continue") { _, _ ->
+                if (seconds == 0) startVoice()
+                else AlertDialog.Builder(this).setTitle("Test Fastest on Pro 500?")
+                    .setMessage("Experimental · " + ModelSpeed.capLabel(seconds) +
+                        " including startup. Fastest can use 10× the credits of Default. Background listening counts.\n\n" +
+                        "Joyride will request sd-ultrafast and stop if the server does not report that model. " +
+                        "A model name cannot verify speed or billing. This choice is never saved.")
+                    .setPositiveButton("Start test") { _, _ -> startVoice(fastestSeconds = seconds) }
+                    .setNegativeButton("Cancel", null).show()
+            }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    private fun resumeHistoryOnce() {
+        if(live || pendingStart || signing || !MemoryVault.enabled(this)) return
+        val p=MemoryVault.prefs(this)
+        val dialog=AlertDialog.Builder(this).setTitle("Resume last history once")
+        if(!p.getBoolean("checkpoint",false)) {
+            dialog.setMessage("Use regular Start with Native memory on and wait for a new save on this build. Then stop and try here within eight hours.")
+                .setPositiveButton("OK",null).show()
+            return
+        }
+        dialog.setMessage("Start a Default voice call using the previous history ID and checkpoint at revision "+
+            p.getLong("revision",0)+"? Skydive may recall prior activity. The last save must be under eight hours old. "+
+            "A mismatch stops startup. Regular Start sends the saved snapshot under a new history ID.")
+            .setPositiveButton("Resume once") { _,_ -> startVoice(resumeHistory=true) }
+            .setNegativeButton("Cancel",null).show()
+    }
+
+    private fun memoryOptions() {
+        if(live || pendingStart || signing) return
+        val p=MemoryVault.prefs(this)
+        val enabled=MemoryVault.enabled(this)
+        val revision=p.getLong("revision",0)
+        val saved="Revision $revision · ${p.getInt("tasks",0)} tasks · ${p.getInt("files",0)} files"
+        val usage=if(p.contains("bytes")) "\n"+p.getInt("items",0)+" history items · "+
+            ((p.getInt("bytes",0)+1023)/1024)+" of 8192 KiB" else ""
+        AlertDialog.Builder(this).setTitle("Native memory · experimental")
+            .setMessage("$saved$usage\n\nRegular voice sessions, including widget and tile starts, will send saved task state to Skydive. Fastest tests stay separate.\n\n" +
+                "Task requests, summaries, text history, actions, opaque history records and task files may contain private information. " +
+                "Stored encrypted on this device until you clear them or sign out. No photo or audio attachments.\n\n"+
+                "A rejected or unconfirmed request stops startup. Matching a revision cannot prove recall. Disable to use normal sessions without sending saved state.")
+            .setPositiveButton(if(enabled) "Disable" else "Enable") { _,_ ->
+                if(!live && !pendingStart) {
+                    p.edit().putBoolean("enabled",!enabled).apply()
+                    Toast.makeText(this,if(enabled) "Memory off · state retained" else "Memory test enabled",Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNeutralButton("Erase") { _,_ ->
+                AlertDialog.Builder(this).setMessage("Delete local task memory and disable it? This cannot be undone. Session diagnostics are separate.")
+                    .setPositiveButton("Erase") { _,_ ->
+                        if(!live && !pendingStart) {
+                            val diagnostics=p.getBoolean("diagnostics",false)
+                            val marker=p.getBoolean("marker",false)
+                            val cleared=runCatching { MemoryVault.erase(this) }.isSuccess
+                            p.edit().putBoolean("diagnostics",diagnostics).putBoolean("marker",marker).apply()
+                            Toast.makeText(this,if(cleared) "Task memory cleared" else "Could not clear memory",Toast.LENGTH_SHORT).show()
+                        }
+                    }.setNegativeButton("Cancel",null).show()
+            }.setNegativeButton("Close",null).show()
+    }
+
+    private fun testStartup() {
+        val choices = arrayOf("Baseline", "History only", "Empty snapshot only", "History + empty snapshot")
+        val tests=sessions.read().filter { it.limit.startsWith("Startup test ·") }.take(4)
+        AlertDialog.Builder(this).setTitle("Test startup once")
+            .apply {
+                if(tests.isNotEmpty()) setNeutralButton("Copy last ${tests.size}") { _,_ ->
+                    copyReport(tests.joinToString("\n\n") { it.details() })
+                }
+            }
+            .setItems(choices) { _, i ->
+                AlertDialog.Builder(this).setTitle(choices[i])
+                    .setMessage("Makes one Default connection and stops at the creation reply or an error. Android still asks for sharing permission. This test never starts screen or microphone capture or sends saved tasks. It may use credits. See Session history for the result.")
+                    .setPositiveButton("Run once") { _, _ -> startVoice(probe=i+1) }
+                    .setNegativeButton("Cancel",null).show()
+            }.setNegativeButton("Cancel",null).show()
+    }
+
+    private fun contextOptions() {
+        val p=MemoryVault.prefs(this)
+        val initial=when {
+            !p.getBoolean("diagnostics",false) -> 0
+            p.getBoolean("marker",false) -> 2
+            else -> 1
+        }
+        var selected=initial
+        AlertDialog.Builder(this).setTitle("Context diagnostics")
+            .setSingleChoiceItems(arrayOf("Off","Log only","Log + Lost context button"),initial) { _,i -> selected=i }
+            .setPositiveButton("Save") { _,_ ->
+                p.edit().putBoolean("diagnostics",selected!=0).putBoolean("marker",selected==2).apply()
+                if(selected==2 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),725)
+            }.setNeutralButton("About") { _,_ ->
+                AlertDialog.Builder(this).setMessage("Records connection, frame and check timing, message types, error categories, command batches, stop commands and available window and revision numbers. No screenshots or message text. See Session history → Copy latest.\n\nTo mark a lapse, use Lost context in the expanded notification. Tapping the notification body stops the call.")
+                    .setPositiveButton("Back") { _,_ -> contextOptions() }.show()
+            }.setNegativeButton("Cancel",null).show()
+    }
+
     private fun options(anchor: View) {
         if (live || pendingStart || signing || popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
+        options.menu.add("Session history").setOnMenuItemClickListener { sessionHistory(); true }
+        val memoryLabel = if(MemoryVault.enabled(this)) "On" else "Off"
+        val prefs = MemoryVault.prefs(this)
+        val diagLabel = if(!prefs.getBoolean("diagnostics",false)) "Off"
+            else if(prefs.getBoolean("marker",false)) "Log + button" else "Log only"
+        options.menu.add("Native memory · $memoryLabel").setOnMenuItemClickListener { memoryOptions(); true }
+        if (MemoryVault.enabled(this)) options.menu.add("Resume last history once")
+            .setOnMenuItemClickListener { resumeHistoryOnce(); true }
+        options.menu.add("Context diagnostics · $diagLabel").setOnMenuItemClickListener { contextOptions(); true }
         options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
             addWidget()
             true
@@ -395,7 +555,88 @@ class MainActivity : ComponentActivity() {
             addTile()
             true
         }
-        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+        if (packageName == "inc.fun.joyride.diagpersonal" || applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            val trace = getSharedPreferences("gesture_diag", MODE_PRIVATE)
+            options.menu.add("Test startup once").setOnMenuItemClickListener { testStartup(); true }
+            options.menu.add("Model speed · Start once").setOnMenuItemClickListener { speedPicker(); true }
+            val saved = defaultMinutes
+            options.menu.add("Session length · " + SessionLimit.label(saved)).setOnMenuItemClickListener {
+                val choices = SessionLimit.options.map {
+                    if (it == SessionLimit.INFINITE) "Infinite · no local timer" else SessionLimit.label(it)
+                }
+                var selected = saved
+                AlertDialog.Builder(this).setTitle("Session length · screen off or lock always stops sharing")
+                    .setSingleChoiceItems(choices.toTypedArray(), SessionLimit.options.indexOf(saved)) { _, index ->
+                        selected = SessionLimit.options[index]
+                    }
+                    .setPositiveButton("Save as default") { _, _ ->
+                        trace.edit().putInt(SessionLimit.DEFAULT_KEY, selected).apply()
+                        Toast.makeText(this, "Default saved · " + SessionLimit.label(selected), Toast.LENGTH_SHORT).show()
+                    }
+                    .setNeutralButton("Start once") { _, _ -> startVoice(selected) }
+                    .setNegativeButton("Cancel", null).show()
+                true
+            }
+            fun duration(name: String, key: String, fallback: Int) {
+                val times = intArrayOf(3, 5, 10, 20, 0)
+                val labels = arrayOf("3 seconds", "5 seconds", "10 seconds", "20 seconds", "Manual only")
+                val i = times.indexOf(trace.getInt(key, fallback)).let { if (it < 0) times.indexOf(fallback) else it }
+                options.menu.add("$name · " + labels[i]).setOnMenuItemClickListener {
+                    AlertDialog.Builder(this).setTitle("Clear " + name.lowercase() + " after")
+                        .setSingleChoiceItems(labels, i) { dialog, index ->
+                            trace.edit().putInt(key, times[index]).apply()
+                            dialog.dismiss()
+                        }.show()
+                    true
+                }
+            }
+            duration("Text captions", "caption_seconds", 5)
+            duration("Drawings", "stroke_seconds", 0)
+            val toolbar = trace.getBoolean(AnnotationToolbar.KEY, AnnotationToolbar.DEFAULT)
+            options.menu.add(if (toolbar) "Hide Edit/Clear toolbar" else "Show Edit/Clear toolbar")
+                .setOnMenuItemClickListener {
+                    trace.edit().putBoolean(AnnotationToolbar.KEY, !toolbar).apply()
+                    true
+                }
+            options.menu.add("Experiments").setOnMenuItemClickListener {
+                val labels = arrayOf("Shorter swipes near edges", "Clear ink on scroll", "Partial stroke eraser")
+                val keys = arrayOf("inset_scroll", "clear_on_scroll", "partial_erase")
+                val values = BooleanArray(keys.size) { trace.getBoolean(keys[it], false) }
+                AlertDialog.Builder(this).setTitle("Experiments for next session")
+                    .setMultiChoiceItems(labels, values) { _, index, checked -> values[index] = checked }
+                    .setPositiveButton("Save") { _, _ ->
+                        val changes = trace.edit()
+                        keys.forEachIndexed { index, key -> changes.putBoolean(key, values[index]) }
+                        changes.apply()
+                    }.setNegativeButton("Cancel", null).show()
+                true
+            }
+            val enabled = trace.getBoolean("enabled", false)
+            options.menu.add(if (enabled) "Disable gesture diagnostics" else "Enable gesture diagnostics")
+                .setOnMenuItemClickListener {
+                    trace.edit().putBoolean("enabled", !enabled).apply()
+                    true
+                }
+            options.menu.add("Gesture history").setOnMenuItemClickListener {
+                val history = trace.getString("history", "").orEmpty()
+                val rows = history.lines().asReversed()
+                AlertDialog.Builder(this).setTitle("Gesture history · newest first")
+                    .setMessage(rows.joinToString("\n").ifBlank { "No events yet" })
+                    .setPositiveButton("Close", null)
+                    .apply {
+                        if (history.isNotBlank()) setNeutralButton("Copy all") { _, _ ->
+                            val clip = ClipData.newPlainText("Joyride gesture history",
+                                "Joyride Diagnostics · oldest first · session time in ms\n" + history)
+                            clip.description.extras = android.os.PersistableBundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                            getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(clip)
+                        }
+                    }
+                    .setNegativeButton("Clear") { _, _ -> trace.edit().remove("history").apply() }
+                    .show()
+                true
+            }
             options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
                 unwrapped = false
                 show(Page.WELCOME)
@@ -406,6 +647,7 @@ class MainActivity : ComponentActivity() {
             accessDenied = false
             awaitingLogin = false
             login.signOut()
+            sessions.clear()
             setup.edit().remove("finished").apply()
             message = ""
             show(Page.SIGN_IN)
@@ -416,11 +658,19 @@ class MainActivity : ComponentActivity() {
         options.show()
     }
 
-    private fun startVoice() {
+    private val defaultMinutes: Int
+        get() = SessionLimit.savedMinutes(getSharedPreferences("gesture_diag", MODE_PRIVATE)
+            .getInt(SessionLimit.DEFAULT_KEY, SessionLimit.DEFAULT_MINUTES))
+
+    private fun startVoice(minutes: Int = defaultMinutes, fastestSeconds: Int = 0, probe:Int = 0, resumeHistory:Boolean = false) {
         if (page != Page.HOME || accessDenied || live || pendingStart) return
         offerWidget = false
         message = ""
         if (!login.signedIn) return show(Page.SIGN_IN)
+        pendingMinutes = minutes
+        pendingFastest = fastestSeconds
+        pendingProbe = probe
+        pendingHistory = resumeHistory
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
         refresh()
@@ -460,7 +710,9 @@ class MainActivity : ComponentActivity() {
         if (result == RESULT_OK && data != null && login.signedIn && !live) {
             if (!connected) message = getString(R.string.controls_timeout)
             else startForegroundService(Intent(this, SkydiveForeground::class.java)
-                .putExtra("projection", data).putExtra("task", ""))
+                .putExtra("projection", data).putExtra("task", "").putExtra(SessionLimit.EXTRA, pendingMinutes)
+                .putExtra(ModelSpeed.EXTRA, pendingFastest).putExtra("startup_test", pendingProbe)
+                .putExtra("resume_history",pendingHistory))
         }
         refresh()
     }

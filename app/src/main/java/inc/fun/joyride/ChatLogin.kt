@@ -1,6 +1,7 @@
 package inc.`fun`.joyride
 
 import android.content.Context
+import inc.`fun`.joyride.skydive.MemoryVault
 import android.net.Uri
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties.*
@@ -18,6 +19,7 @@ class ChatLogin(context: Context) {
         const val RETURN_SCHEME = "inc.fun.joyride.signin"
     }
 
+    private val app = context.applicationContext
     private val returnMessage = context.getString(R.string.return_to_finish)
     private val declinedMessage = context.getString(R.string.login_cancelled)
     private val store = context.getSharedPreferences("account", Context.MODE_PRIVATE)
@@ -37,6 +39,7 @@ class ChatLogin(context: Context) {
     }
 
     fun signOut() {
+        MemoryVault.erase(app)
         store.edit().clear().apply()
         KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
     }
@@ -143,6 +146,7 @@ class ChatLogin(context: Context) {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key())
             val bytes = cipher.iv + cipher.doFinal(auth.toString().toByteArray())
+            if(fields["grant_type"]=="authorization_code") MemoryVault.erase(app)
             check(store.edit().putString("session", Base64.encodeToString(bytes, Base64.NO_WRAP)).commit())
             return access
         } finally { request.disconnect() }

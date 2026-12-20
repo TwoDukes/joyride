@@ -5,6 +5,22 @@
 // about whether Android has already acted. RPC and envelope errors are fatal.
 export class InvalidCommand extends Error {}
 
+// Only fixed categories or a validated nonnegative number cross the diagnostic bridge.
+export function noteContext(tag, n = -1) {
+  try { if (typeof contextTrace === 'function') contextTrace(tag, n); } catch {}
+}
+function safetyFailure(code) {
+  noteContext(code);
+  const e = Error('Safety check did not allow execution');
+  e.safety = code;
+  return e;
+}
+
+// The Android host supplies this optional hook. Never forward IDs, text, or unknown tool names.
+export function traceGesture(message) {
+  try { if (typeof gestureTrace === 'function') gestureTrace(message); } catch {}
+}
+
 // The Swift decoder reads independent nested containers for the two
 // axes. A relative move needs a known cursor on this Android window.
 function axis(value, origin) {
@@ -17,16 +33,52 @@ function axis(value, origin) {
   throw new InvalidCommand('Invalid or unanchored move axis');
 }
 
-// Ink points arrive as picture-pixel strings, distinct from pointer axes.
-// Only a finished annotation crosses the device boundary. Never treat an
-// unsupported tool (e.g. selection or paste) as an Android input command.
+// Keep Android's other names and Joyride's custom palette intact. Convert
+// common unsupported names to the same opaque RGB values as explicit hex.
+const inkAliases = new Map([
+  ['orange', '#FF8000'], ['pink', '#FFC0CB'], ['brown', '#A52A2A'],
+  ['gold', '#FFD700'], ['violet', '#EE82EE'], ['indigo', '#4B0082'],
+  ['coral', '#FF7F50'], ['turquoise', '#40E0D0'], ['lavender', '#E6E6FA'],
+]);
+
+function inkTint(color, writing) {
+  if (typeof color === 'string' && /^(#[\da-f]{6}|[a-z]{1,16})$/i.test(color))
+    return inkAliases.get(color.toLowerCase()) ?? color;
+  if (color != null) traceGesture('ink invalid color, using default');
+  return writing ? 'white' : 'blue';
+}
+
+// Edits stay on the same serialized, frame-checked drawing channel as pen strokes.
+// Only trace structural information. Unrecognized values may contain user text.
 export function desktopInk(command, frame) {
   if (command.type === 'computer.annotations.clear') return {clear:true};
   const {tool, points, text, color, gesture, size} = command;
   const writing = tool === 'text1';
-  if ((!writing && !/^pen[2-7]?$/.test(typeof tool === 'string' ? tool : '')) ||
-      (gesture != null && gesture !== 'stroke') || !Array.isArray(points) ||
-      !points.length || points.length > 4096 || (size != null && (!Number.isFinite(size) || size <= 0)))
+  const pen = typeof tool === 'string' && /^pen[2-7]?$/.test(tool);
+  const erasing = tool === 'eraser';
+  const selecting = tool === 'selection';
+  const gestures = ['stroke','tap','drag','move','select','rectangle','box','lasso','delete','deselect','erase'];
+  const mode = gesture == null ? 'stroke' : gestures.includes(gesture) ? gesture : 'unknown';
+  if (!pen && !writing) {
+    const label = erasing || selecting ? tool : 'unknown';
+    const shape = !Array.isArray(points) ? 'none' : !points.length ? 'empty' :
+      typeof points[0] === 'string' ? 'string' : Array.isArray(points[0]) ? 'array' : typeof points[0];
+    traceGesture('ink ' + label + ' ' + mode + ' ' + shape + ' n=' +
+      (Array.isArray(points) ? points.length : 0) + (text ? ' +text' : ''));
+    const fields = ['dx','dy','offset','rect','bounds','action','operation','target','ids','size']
+      .filter(k => command[k] != null);
+    if (fields.length) traceGesture('fields ' + fields.join(','));
+  }
+  if (selecting && ['delete','deselect'].includes(mode) && text == null &&
+      (points == null || (Array.isArray(points) && points.length === 0))) {
+    return {inkOp:mode,xy:[],size:1};
+  }
+  const valid = erasing ? ['stroke','erase','tap','drag'].includes(mode) :
+    selecting ? ['stroke','tap','select','rectangle','box','lasso','drag','move'].includes(mode) :
+    (pen || writing) && mode === 'stroke';
+  if (!valid || !Array.isArray(points) || !points.length || points.length > 4096 ||
+      (size != null && (!Number.isFinite(size) || size <= 0)) ||
+      ((erasing || selecting) && text != null && text !== ''))
     throw new InvalidCommand('Unsupported ink');
   if (writing && (typeof text !== 'string' || !text.trim() || text.length > 8192 || points.length !== 1))
     throw new InvalidCommand('Invalid ink text');
@@ -37,7 +89,16 @@ export function desktopInk(command, frame) {
       throw new InvalidCommand('Invalid ink point');
     xy.push(+pair[1], +pair[2]);
   }
-  const tint = typeof color === 'string' && /^(#[\da-f]{6}|[a-z]{1,16})$/i.test(color) ? color : (writing ? 'white' : 'blue');
+  if (erasing || selecting) {
+    const inkOp = erasing ? 'erase' : ['move','drag'].includes(mode) ? 'move' :
+      ['rectangle','box'].includes(mode) ? 'box' : mode === 'lasso' ? 'lasso' : 'select';
+    if ((mode === 'tap' && points.length !== 1) ||
+        (inkOp === 'lasso' && points.length < 3) ||
+        (['move','box'].includes(inkOp) && points.length < 2))
+      throw new InvalidCommand('Unsupported ink');
+    return {inkOp,xy,size:size ?? (erasing ? 16 : 12)};
+  }
+  const tint = inkTint(color, writing);
   return {xy, color:tint, size:size ?? (writing ? 24 : 4), ...(writing && {text})};
 }
 
@@ -268,16 +329,24 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
   }
   async function receive(event, report, skip) {
     if (event.type === 'computer.safety.started') {
-      if (check) throw Error('Overlapping safety checks');
+      if (check) throw safetyFailure('SAFETY_OVERLAP');
+      if (typeof event.check_id !== 'string' || !event.check_id.trim() || event.check_id.length > 256)
+        throw safetyFailure('SAFETY_INVALID');
+      noteContext('CHECK');
       check = identifier(event.check_id);
       interrupt();
       return;
     }
     if (event.type === 'computer.safety.finished') {
       if (!check || check !== event.check_id || event.outcome !== 'allowed') {
+        const code = !check ? 'SAFETY_MISSING' : check !== event.check_id ? 'SAFETY_MISMATCH' :
+          event.outcome === 'blocked' ? 'SAFETY_BLOCKED' : event.outcome === 'cancelled' ? 'SAFETY_CANCELLED' :
+          event.outcome === 'unavailable' ? 'SAFETY_UNAVAILABLE' : 'SAFETY_INVALID';
+        const error = safetyFailure(code);
         await stop();
-        throw Error('Safety check did not allow execution');
+        throw error;
       }
+      noteContext('ALLOWED');
       check = undefined;
       return;
     }
@@ -343,6 +412,7 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
         const previousTap = tap;
         tap = undefined;
         if (!command || (started !== revision && !terminal)) {
+          traceGesture(!command ? 'skip: interrupted' : 'skip: revision changed');
           acknowledge(id, 'skipped');
           continue;
         }
@@ -351,6 +421,7 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
         // batch. A hangup still releases the whole session immediately.
         if (command.type === 'computer.stop' && endVoiceTurn) {
           interrupt({voiceStop:true});
+          noteContext('STOP_COMMAND');
           endVoiceTurn();
           acknowledge(id, 'succeeded');
           continue;
@@ -360,11 +431,21 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
         // A burst of wheel deltas can refer to the same picture. Never
         // act twice on a spent observation.
         if (occupied || (command.type === 'computer.scroll' && wheel.has(stamp))) {
+          traceGesture(occupied ? 'skip: busy' : 'skip: repeated scroll');
           if (breaksSequence(command.type)) interrupt();
           acknowledge(id, 'skipped');
           continue;
         }
+        const tracked = ['computer.scroll','computer.click','computer.move','computer.ink',
+          'computer.hold','computer.release','computer.drag'].includes(command.type);
+        if (tracked) {
+          const age = Date.now() + 2208988800000 - stamp;
+          traceGesture(command.type.slice(9) + ' / frame ' + age + 'ms');
+        }
         const result = await execute(command, ++serial, stamp, previousTap);
+        if (result.invalid) traceGesture('invalid_command');
+        else if (result.interrupted) traceGesture('stale_context');
+        else if (result.noop) traceGesture('no motion');
         tap = result.tap;
         if (result.yielded) { await finish(id); break; }
         if (command.type === 'computer.scroll' && !result.noop) wheel.add(stamp);

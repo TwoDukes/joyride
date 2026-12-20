@@ -99,6 +99,7 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
                 "" -> {
                     val endX = p.getInt("to_x") * sx
                     val endY = p.getInt("to_y") * sy
+                    overlay.record("px ${x.toInt()},${y.toInt()} > ${endX.toInt()},${endY.toInt()}")
                     val path = at(x, y).apply { lineTo(endX, endY) }
                     overlay.point(endX, endY, false, 200)
                     dispatch(StrokeDescription(path, 0, 200), done)
@@ -111,15 +112,22 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
 
     private fun dispatch(stroke: StrokeDescription, done: (Boolean) -> Unit) {
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val started = android.os.SystemClock.elapsedRealtime()
         val callback = object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription) = done(true)
-            override fun onCancelled(description: GestureDescription) = done(false)
+            private fun result(ok: Boolean) {
+                val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                overlay.record((if (ok) "completed " else "cancelled ") + elapsed + "ms")
+                done(ok)
+            }
+            override fun onCompleted(description: GestureDescription) = result(true)
+            override fun onCancelled(description: GestureDescription) = result(false)
         }
         val accepted = try { ax.dispatchGesture(gesture, callback, main) }
         catch (e: RuntimeException) {
             Log.w("Joyride", "Touch dispatch failed", e)
             false
         }
+        overlay.record(if (accepted) "Android accepted" else "Android rejected")
         if (!accepted) done(false)
     }
 }

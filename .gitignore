@@ -12,3 +12,14 @@ local.properties
 .DS_Store
 
 /dist/
+
+*.pfx
+*.key
+*.p8
+*.zip
+*.apk.idsig
+*.log
+.env
+.env.*
+__pycache__/
+*.pyc

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name" translatable="false">Joyride Personal</string>
+    <string name="controls_name">Joyride Personal Controls</string>
+    <string name="widget_name">Start Joyride Personal</string>
+    <string name="widget_description">Start a Joyride Personal call with your saved session length.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Joyride Personal → Start Joyride Personal.</string>
+    <string name="tile_already_added">Joyride Personal is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add Joyride Personal.</string>
+</resources>

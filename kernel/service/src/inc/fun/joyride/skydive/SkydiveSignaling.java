@@ -14,7 +14,9 @@ import org.json.JSONObject;
 /** A single fresh, typed session. Neither the peer nor a tool can supply a URL,
  * headers, model, credentials or a session to resume. */
 final class SkydiveSignaling implements AutoCloseable {
-    record Answer(String id, String sdp, String type) {}
+    // Publicly reported candidate name. No way for a command to specify an arbitrary model.
+    static final String FASTEST_MODEL = "sd-ultrafast";
+    record Answer(String id, String sdp, String type, String reportedModel) {}
     enum Platform {
         ANDROID("android"), MACOS_EVALUATION("macos");
         final String wire;
@@ -60,6 +62,9 @@ final class SkydiveSignaling implements AutoCloseable {
                         || message.contains("entitlement") || message.contains("forbidden")
                         || message.contains("not enabled") || message.contains("authorization")) return "access";
                 if (message.contains("sdp") || message.contains("webrtc")) return "transport";
+                if (words.contains("state checkpoint")) return "checkpoint";
+                if (words.contains("state snapshot")) return "snapshot";
+                if (words.contains("history")) return "history";
                 for (String field : java.util.List.of("keyboard", "command_extensions", "timing", "reasoning_effort",
                         "drawing", "previews", "model", "audio", "video", "transport", "computer", "input", "session"))
                     if (message.contains(field)) return field;
@@ -84,6 +89,18 @@ final class SkydiveSignaling implements AutoCloseable {
         this.budget = budget;
     }
 
+    // Isolated tests always construct fresh empty values, without opening the vault.
+    static JSONObject testFields(int probe) throws Exception {
+        if (probe < 1 || probe > 4) throw new IllegalArgumentException();
+        JSONObject test = new JSONObject();
+        if (probe == 2 || probe == 4)
+            test.put("history", new JSONObject().put("id", java.util.UUID.randomUUID().toString())
+                .put("number", 1).put("resume", false).put("retention_days", 14).put("remaining_items", 0));
+        if (probe == 3 || probe == 4)
+            test.put("state_snapshot", MemoryState.Companion.empty().getJSONObject("snapshot"));
+        return test;
+    }
+
     static JSONObject offer(String sdp) throws Exception {
         return offer(sdp, PROTOTYPE_PLATFORM);
     }
@@ -93,6 +110,14 @@ final class SkydiveSignaling implements AutoCloseable {
     }
 
     static JSONObject offer(String sdp, Platform platform, boolean ink) throws Exception {
+        return offer(sdp, platform, ink, false);
+    }
+
+    static JSONObject offer(String sdp, Platform platform, boolean ink, boolean fastest) throws Exception {
+        return offer(sdp, platform, ink, fastest, null);
+    }
+
+    static JSONObject offer(String sdp, Platform platform, boolean ink, boolean fastest, JSONObject memory) throws Exception {
         // The foreground overlay renders annotations in both input modes.
         var drawing = new JSONArray();
         if (ink) drawing.put("ink");
@@ -104,8 +129,20 @@ final class SkydiveSignaling implements AutoCloseable {
                 .put("symbolic_hotkeys", new JSONArray()))
             .put("drawing", new JSONObject().put("supported", drawing))
             .put("previews", new JSONArray());
+        JSONObject session = new JSONObject().put("type", "skydive").put("computer", computer).put("input", new JSONArray());
+        if (memory != null) {
+            if (fastest) throw new IllegalArgumentException();
+            boolean checkpoint = memory.has("state_checkpoint");
+            JSONObject history = memory.optJSONObject("history");
+            if (checkpoint != (history != null && Boolean.TRUE.equals(history.opt("resume")))
+                    || (checkpoint && memory.has("state_snapshot"))) throw new IllegalArgumentException();
+            if (checkpoint) session.put("state_checkpoint", memory.getJSONObject("state_checkpoint"));
+            if (memory.has("history")) session.put("history", memory.getJSONObject("history"));
+            if (memory.has("state_snapshot")) session.put("state_snapshot", memory.getJSONObject("state_snapshot"));
+        }
+        if (fastest) session.put("model", FASTEST_MODEL);
         return new JSONObject()
-            .put("session", new JSONObject().put("type", "skydive").put("computer", computer).put("input", new JSONArray()))
+            .put("session", session)
             .put("transport", new JSONObject().put("type", "webrtc").put("dcid", 0).put("sdp", sdp));
     }
 
@@ -116,7 +153,10 @@ final class SkydiveSignaling implements AutoCloseable {
                 || !(transport.opt("sdp") instanceof String sdp) || !sdp.startsWith("v=0"))
             throw new IOException("Invalid Skydive answer");
         // The service's session identifier is needed only by the peer.
-        return new Answer(id, sdp, "skydive");
+        Object hint = session.opt("model");
+        String model = session.isNull("model") ? "" :
+            FASTEST_MODEL.equals(hint) ? FASTEST_MODEL : "sd-fast".equals(hint) ? "sd-fast" : "other";
+        return new Answer(id, sdp, "skydive", model);
     }
 
     private int remaining(long deadline) throws IOException {
@@ -125,9 +165,13 @@ final class SkydiveSignaling implements AutoCloseable {
         return (int) ms;
     }
 
-    public Answer answer(String sdp, boolean ink) throws Exception {
+    public Answer answer(String sdp, boolean ink, boolean fastest) throws Exception {
+        return answer(sdp, ink, fastest, null);
+    }
+
+    public Answer answer(String sdp, boolean ink, boolean fastest, JSONObject memory) throws Exception {
         long deadline = clock.getAsLong() + budget;
-        byte[] body = offer(sdp, PROTOTYPE_PLATFORM, ink).toString().getBytes(StandardCharsets.UTF_8);
+        byte[] body = offer(sdp, PROTOTYPE_PLATFORM, ink, fastest, memory).toString().getBytes(StandardCharsets.UTF_8);
         String credential = login.current(remaining(deadline));
         if (credential.isBlank()) throw new IOException("Sign-in required");
         HttpsURLConnection request = (HttpsURLConnection) new URL("https://chatgpt.com/realtime/sd").openConnection();

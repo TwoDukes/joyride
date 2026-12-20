@@ -210,6 +210,21 @@ const inkText = {type:'computer.ink',tool:'text1',points:['150,240'],color:'blue
 const stroke = {type:'computer.ink',tool:'pen',points:['105,90','100,95','105,100'],color:'blue',size:4};
 const clearInk = {type:'computer.annotations.clear'};
 
+test('pen and caption aliases use explicit RGB without changing Android names or hex', () => {
+  for (const cmd of [stroke, inkText]) {
+    const tint = color => desktopInk({...cmd, color}, frame(1)).color;
+    for (const name of ['orange', 'Orange', 'ORANGE'])
+      assert.equal(tint(name), tint('#FF8000'));
+    for (const color of ['#FF8000', '#ff8000', 'red', 'yellow', 'green', 'cyan', 'purple', 'blue'])
+      assert.equal(tint(color), color);
+    for (const [name, hex] of Object.entries({pink:'#FFC0CB',brown:'#A52A2A',gold:'#FFD700',
+      violet:'#EE82EE',indigo:'#4B0082',coral:'#FF7F50',turquoise:'#40E0D0',lavender:'#E6E6FA'}))
+      assert.equal(tint(name), hex);
+    assert.equal(tint('#xyz'), tint(undefined));
+    assert.equal(tint('constructor'), 'constructor');
+  }
+});
+
 test('uncolored captions use white while explicit colors, sizes and pen defaults survive', () => {
   const text = {...inkText, color:undefined, size:50};
   assert.deepEqual(desktopInk(text, frame(1)), {xy:[150,240],color:'white',size:50,text:'391'});
@@ -359,7 +374,7 @@ test('a rejected Home overlay never acknowledges a mark as shown or retries it',
 
 test('ink is bounded to its picture and unavailable to background calls', async () => {
   for (const command of [{...stroke,points:['540,0']},{...stroke,points:['0,0 click']},
-    {...stroke,tool:'selection'},{...inkText,text:' '},{...stroke,points:Array(4097).fill('0,0')}]) {
+    {...stroke,tool:'selection',gesture:'paste'},{...inkText,text:' '},{...stroke,points:Array(4097).fill('0,0')}]) {
     const {stream,calls} = await live();
     await stream.next({video:true});
     assert.equal((await stream.receive(commands(0,ready('bad',command)))).results[0].status,'failed');
@@ -1673,4 +1688,128 @@ test('long or repeated sleeps separate clicks even when their picture is the sam
     assert.equal(calls.filter(c => c.op === 'click').length,1);
     await stream.stop();
   }
+});
+
+test('gesture diagnostics distinguish a repeated scroll, expired picture and invalid fields', async t => {
+  const trace = [];
+  t.after(() => { delete globalThis.gestureTrace; });
+  globalThis.gestureTrace = line => trace.push(line);
+  let frameIndex = 0;
+  const {stream, calls} = await live({
+    skydive_frame:() => ({...video(++frameIndex),width:736,height:540})
+  });
+  await stream.next({video:true});
+  const scroll = {type:'computer.scroll',dx:0,dy:-200};
+  const result = await stream.receive(commands(0,ready('anchor',move(440,378)),
+    ready('first',scroll), ready('duplicate',scroll)));
+  assert.deepEqual(result.results.map(r => r.status),['succeeded','succeeded','skipped']);
+  assert.ok(trace.includes('skip: repeated scroll'));
+  const stale = await stream.receive(commands(1,ready('expired',scroll)));
+  assert.equal(stale.results[0].code,'stale_context');
+  assert.ok(trace.includes('skip: picture expired'));
+  await stream.next({video:true});
+  const bad = await stream.receive(commands(2,ready('secret id',{type:'computer.scroll',dy:-200,text:'secret text'},2)));
+  assert.equal(bad.results[0].code,'invalid_command');
+  assert.ok(trace.includes('computer.scroll fields rejected'));
+  assert.ok(!trace.join('').includes('secret'));
+  const drags = calls.filter(c => c.op === 'drag');
+  assert.equal(drags.length,1);
+  const p = drags[0].params;
+  assert.deepEqual([p.from_x,p.from_y,p.to_x,p.to_y],[440,378,440,178]);
+  await stream.stop();
+});
+
+test('an unavailable trace sink cannot suppress a valid scroll', async t => {
+  t.after(() => { delete globalThis.gestureTrace; });
+  globalThis.gestureTrace = () => { throw Error('overlay closed'); };
+  const {stream,calls} = await live();
+  await stream.next({video:true});
+  const result = await stream.receive(commands(0,ready('go',{type:'computer.scroll',dx:0,dy:-200})));
+  assert.equal(result.results[0].status,'succeeded');
+  assert.equal(calls.filter(c => c.op === 'drag').length,1);
+  await stream.stop();
+});
+
+test('ink diagnostics name malformed edit requests and keep arbitrary values private', async t => {
+  const lines = [];
+  t.after(() => { delete globalThis.gestureTrace; });
+  globalThis.gestureTrace = line => lines.push(line);
+  for (const [tool,label] of [['eraser','eraser'],['selection','selection'],['private tool','tool/shape']]) {
+    const {stream,calls} = await live();
+    await stream.next({video:true});
+    const receipt = await stream.receive(commands(0,ready('x',{...stroke,tool,text:'private text'})));
+    assert.equal(receipt.results[0].code,'invalid_command');
+    assert.ok(lines.includes('computer.ink ' + label + ' rejected'));
+    assert.equal(calls.some(c => c.op === 'skydive_ink'),false);
+    await stream.stop();
+  }
+  assert.ok(!lines.join('').includes('private'));
+});
+
+test('foreground edit tools use only ink RPC in drawing order, including captions', async () => {
+  const {stream,calls} = await live();
+  await stream.next({video:true});
+  const select = {...stroke,tool:'selection'};
+  const edits = [stroke, inkText, {...stroke,tool:'eraser'},select,
+    {...select,gesture:'drag'}, {...select,gesture:'delete',points:[]}];
+  const result = await stream.receive(commands(0,...edits.map((c,i)=>ready('mark'+i,c))));
+  assert.deepEqual(result.results.map(x=>x.status), edits.map(()=>'succeeded'));
+  assert.ok(calls.slice(2).every(c=>c.op==='skydive_ink' && c.params.input_window===7));
+  assert.deepEqual(calls.slice(2).map(c=>c.params.inkOp),[undefined,undefined,'erase','select','move','delete']);
+  await stream.stop();
+});
+
+test('bad edit geometry, unknown tools and expired frames cannot edit anything', async () => {
+  for (const cmd of [{...stroke,tool:'eraser',points:['540,2']},
+    {...stroke,tool:'selection',gesture:'drag',points:['1,2']},
+    {...stroke,tool:'eraser',gesture:'delete'}, {...stroke,tool:'other'}]) {
+    const {stream,calls}=await live();
+    await stream.next({video:true});
+    const result = await stream.receive(commands(0,ready('bad',cmd)));
+    assert.equal(result.results[0].code,'invalid_command');
+    assert.equal(calls.length,2);
+    await stream.stop();
+  }
+  const {stream,calls}=await live();
+  await stream.next({video:true});
+  const result=await stream.receive(commands(0,ready('expired',{...stroke,tool:'eraser'},23)));
+  assert.equal(result.results[0].code,'stale_context');
+  assert.equal(calls.length,2);
+  await stream.stop();
+});
+
+test('a missed selection prevents dependent delete from reaching the app', async () => {
+  const {stream,calls} = await live({skydive_ink:()=>false});
+  await stream.next({video:true});
+  const result = await stream.receive(commands(0,
+    ready('pick',{...stroke,tool:'selection',points:['100,200']}),
+    ready('delete',{type:'computer.press',key:'Delete'})));
+  assert.deepEqual(result.results.map(r=>r.status),['skipped','skipped']);
+  assert.deepEqual(calls.slice(2).map(c=>c.op),['skydive_ink']);
+  await stream.stop();
+});
+
+test('inset experiment keeps an upward scroll under the pointer and off the edge', async () => {
+  const {stream,calls} = await setup({
+    skydive_open:()=>({app:'phone', stream_id:'a',foreground:true, inset:true}),
+    skydive_frame:()=>video(1)
+  });
+  await stream.next({video:true});
+  await stream.receive(commands(0,ready('m',move(320,420)),
+    ready('s',{type:'computer.scroll',dx:0,dy:-900})));
+  assert.deepEqual(calls.filter(c=>c.op==='drag').map(c=>c.params),
+    [{app:'phone',stream_id:'a',input_window:7,from_x:320,from_y:420,to_x:320,to_y:97}]);
+  await stream.stop();
+});
+
+test('inset mode rejects a near-edge tap instead of retrying a short swipe', async () => {
+  const {stream,calls} = await setup({
+    skydive_open:()=>({app:'phone',stream_id:'a',foreground:true,inset:true}),
+    skydive_frame:()=>video(1)
+  });
+  await stream.next({video:true});
+  await stream.receive(commands(0,ready('m',move(320,100)),
+    ready('s',{type:'computer.scroll',dx:0,dy:-900})));
+  assert.ok(!calls.some(c=>['drag','click'].includes(c.op)));
+  await stream.stop();
 });

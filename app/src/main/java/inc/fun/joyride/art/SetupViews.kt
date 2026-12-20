@@ -519,7 +519,8 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         panel.show(signing, finishing, canResume, error)
     }
 
-    fun show(live: Boolean, pending: Boolean, message: String, addWidget: (() -> Unit)? = null) {
+    fun show(live: Boolean, pending: Boolean, message: String, addWidget: (() -> Unit)? = null,
+             history: (() -> Unit)? = null) {
         access?.let {
             removeView(it)
             access = null
@@ -531,7 +532,14 @@ internal class HomeView(context: Context, start: () -> Unit, options: (View) -> 
         button.isEnabled = live || !pending
         button.isLongClickable = !live && !pending
         menu.visibility = if (live || pending) INVISIBLE else VISIBLE
-        if (addWidget != null && !live && !pending && message.isEmpty()) {
+        if (history != null && !live && !pending) {
+            status.text = message
+            status.setTextColor(0xff67b3ff.toInt())
+            status.minimumHeight = context.dp(48)
+            status.setOnClickListener { history() }
+            status.isFocusable = true
+            status.visibility = VISIBLE
+        } else if (addWidget != null && !live && !pending && message.isEmpty()) {
             status.setText(R.string.add_widget)
             status.setTextColor(0xff67b3ff.toInt())
             status.minimumHeight = context.dp(48)

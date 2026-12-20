@@ -40,13 +40,15 @@ internal class Description : SdpObserver {
 }
 
 internal class SkydivePeer(private val owner: SkydiveForeground, private val task: String,
-    private val permission: Intent, private var size: Pair<Int, Int>) : AutoCloseable {
+    private val permission: Intent, private var size: Pair<Int, Int>, private val fastest: Boolean, private val probe:Int = 0,
+    private val resumeHistory:Boolean = false) : AutoCloseable {
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "Skydive-WebRTC") }.asCoroutineDispatcher()
     private val scope = CoroutineScope(worker + SupervisorJob())
     private val login = ChatLogin(owner)
     private val voice = task.isEmpty()
     private val ink = true
+    @Volatile private var answerModel = ""
     private var egl: EglBase? = null
     private var factory: PeerConnectionFactory? = null
     private var pc: PeerConnection? = null
@@ -62,19 +64,24 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
     @Volatile private var live = false
     private val calls = SkydiveCalls(owner, ::send, ::activate, { outcome ->
         when (outcome) {
-            SkydiveCalls.Outcome.FINISHED -> finish(null)
-            SkydiveCalls.Outcome.FAILED -> finish("Session declined or interrupted")
-            SkydiveCalls.Outcome.ACCESS_DENIED -> finish("Skydive access denied", denied = true)
+            SkydiveCalls.Outcome.PROBE_CREATED, SkydiveCalls.Outcome.FINISHED, SkydiveCalls.Outcome.HANGUP,
+            SkydiveCalls.Outcome.SERVER_CLOSED, SkydiveCalls.Outcome.STOP_COMMAND ->
+                finish(null, cause = outcome.label)
+            SkydiveCalls.Outcome.ACCESS_DENIED -> finish(outcome.label, denied = !fastest)
+            else -> finish(outcome.label)
         }
     }, owner::dispatch)
-    private fun finish(reason: String?, denied: Boolean = false) {
-        main.post { if (!closed) owner.end(reason, accessDenied = denied) }
+    private fun finish(reason: String?, denied: Boolean = false, cause: String? = null) {
+        // The protocol callback already runs on main. Preserve its order relative
+        // to later transport teardown rather than queuing a second callback.
+        val notify = Runnable { if (!closed) owner.end(reason, accessDenied = denied, cause = cause) }
+        if (Looper.myLooper() === Looper.getMainLooper()) notify.run() else main.post(notify)
     }
     private fun send(text: String) {
         if (closed) return
         scope.launch {
             if (!closed && channel?.send(DataChannel.Buffer(ByteBuffer.wrap(text.toByteArray()), false)) != true)
-                finish("Connection lost")
+                finish("Data channel send failed")
         }
     }
 
@@ -82,14 +89,31 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
 
     private val events = object : PeerEvents() {
         override fun onConnectionChange(state: PeerConnectionState) {
-            if (state == PeerConnectionState.FAILED || state == PeerConnectionState.DISCONNECTED ||
-                state == PeerConnectionState.CLOSED) finish("Connection lost")
+            when (state) {
+                PeerConnectionState.FAILED -> finish("WebRTC connection failed")
+                PeerConnectionState.CLOSED -> finish("WebRTC connection closed")
+                PeerConnectionState.DISCONNECTED, PeerConnectionState.CONNECTED -> {
+                    val up = state == PeerConnectionState.CONNECTED
+                    if (!live) {
+                        if (!up) finish("Connection lost")
+                        return
+                    }
+                    main.post {
+                        if (!closed) {
+                            // Retire the old input generation before accepting a recovered frame.
+                            owner.linkChanged(up)
+                            calls.post("link", if (up) "connected" else "disconnected")
+                        }
+                    }
+                }
+                else -> Unit
+            }
         }
     }
     private val listener = object : DataChannel.Observer {
         override fun onBufferedAmountChange(previous: Long) {}
         override fun onStateChange() {
-            scope.launch { if (!closed && channel?.state() == DataChannel.State.CLOSED) finish("Channel closed") }
+            scope.launch { if (!closed && channel?.state() == DataChannel.State.CLOSED) finish("Data channel closed") }
         }
         override fun onMessage(buffer: DataChannel.Buffer) {
             if (buffer.binary || buffer.data.remaining() > 65536) return finish("Invalid message")
@@ -110,7 +134,9 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                             .put("input_window", epoch).put("frame_id", stamp).put("input_video_capture_ntp_ms", stamp)
                             .put("width", w).put("height", h))
                     }
-                }, { finish("Video encoding failed") })
+                }, { finish("Video encoding failed") }, {
+                    if (live && !closed) main.post { if(!closed) owner.event("FRAME_TICK") }
+                })
                 stage = "H.264"
                 check(encoder.supportedCodecs.isNotEmpty())
                 val builder = PeerConnectionFactory.builder().setVideoEncoderFactory(encoder)
@@ -152,25 +178,50 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
                 check(sdp.contains("H264/"))
                 if (closed) return@launch
                 stage = "Sign-in or signaling"
+                val useMemory = probe == 0 && voice && !fastest && MemoryVault.enabled(owner)
+                check(!resumeHistory || useMemory)
+                val memory = if (probe != 0) SkydiveSignaling.testFields(probe) else if (useMemory) {
+                    stage = if(resumeHistory) "Local checkpoint preparation" else "Opening task memory"
+                    withContext(Dispatchers.IO) {
+                        MemoryVault.open(owner).also { calls.memory = it }.begin(resume=resumeHistory)
+                    }
+                } else null
+                if (closed) return@launch
+                val expected = if (!useMemory && probe != 4) null else requireNotNull(memory).let {
+                    val h = it.getJSONObject("history")
+                    val state=it.getJSONObject(if(resumeHistory) "state_checkpoint" else "state_snapshot")
+                    JSONObject(h.toString()).put("revision",state.getLong("revision"))
+                }
+                if (expected != null) main.post {
+                    calls.memory?.let { owner.memoryUsage(it.usage) }
+                    owner.event(if(probe == 4) "TEST_OFFER" else if(resumeHistory) "CHECKPOINT_OFFER" else "OFFER",expected.getLong("revision"))
+                }
+                stage = if (resumeHistory) "Checkpoint handshake" else if (useMemory) "Memory handshake" else "WebRTC"
                 val answer = withContext(Dispatchers.IO) {
                     var refresh = false
                     val signal = SkydiveSignaling({ login.access(refresh) }, SystemClock::elapsedRealtime,
                         owner.handshake, Dispatchers.IO.asExecutor()).also { exchange = it }
                     if (closed) error("Stopped")
-                    try { signal.answer(sdp, ink) }
+                    try { signal.answer(sdp, ink, fastest, memory) }
                     catch (e: SkydiveSignaling.Status) {
                         if (e.code != 401 || closed) throw e
                         refresh = true
-                        signal.answer(sdp, ink)
+                        signal.answer(sdp, ink, fastest, memory)
                     }
                 }
                 if (closed) return@launch
                 stage = "Answer"
-                calls.post("start", JSONObject().put("id", answer.id()).put("task", task).put("ink", ink))
+                main.post { if(!closed) owner.event("ANSWER") }
+                answerModel = answer.reportedModel()
+                val inset = owner.getSharedPreferences("gesture_diag", Context.MODE_PRIVATE)
+                    .getBoolean("inset_scroll", false)
+                calls.post("start", JSONObject().put("id", answer.id()).put("task", task)
+                    .put("ink", ink).put("inset", inset).put("memory", expected).put("probe",probe != 0))
                 Description().also { peer.setRemoteDescription(it,
                     SessionDescription(SessionDescription.Type.ANSWER, answer.sdp())) }.await()
             } catch (e: SkydiveSignaling.Status) {
-                finish("Skydive HTTP ${e.code} ${e.category}", e.accessDenied())
+                // A refusal for an experimental model says nothing about normal access.
+                finish("Skydive HTTP ${e.code} ${e.category}", !fastest && e.accessDenied())
             } catch (e: Exception) {
                 Log.w("Joyride", "$stage failed: " + e.javaClass.simpleName)
                 finish("$stage failed")
@@ -191,13 +242,19 @@ internal class SkydivePeer(private val owner: SkydiveForeground, private val tas
         }
     }
 
-    private fun activate() {
+    private fun activate(createdModel: String) {
         if (closed) return
+        if (probe != 0) return finish("Startup test stopped before capture")
+        // Both the SDP answer and the matching session.created may omit the model.
+        // Refuse an unverified Fastest request before starting screen capture or the mic.
+        val verdict = ModelSpeed.assess(fastest, answerModel, createdModel)
+        if (!verdict.accept) return finish(verdict.label)
+        if (!owner.modelReady(verdict.label)) return
         scope.launch {
             try {
                 if (closed) return@launch
                 val capturer = ScreenCapturerAndroid(permission, object : MediaProjection.Callback() {
-                    override fun onStop() = finish(null)
+                    override fun onStop() = finish(null, cause = "Android ended screen sharing")
                     override fun onCapturedContentResize(width: Int, height: Int) {
                         main.post { if (!closed) owner.observe() }
                     }

@@ -25,6 +25,38 @@ class ProtocolTest {
         assertFalse(denied(400, "unsupported platform"))
     }
 
+    @Test fun burstFramesGetDistinctRealTicks() {
+        var ns=0L
+        val waits=mutableListOf<Long>()
+        val clock=PictureClock({ns},{waits.add(it);ns+=it},4_000_000_000_000L)
+        ns=591_100_000
+        val first=clock.next()
+        ns=591_920_000
+        val second=clock.next()
+        assertFalse(first.collision)
+        assertTrue(second.collision)
+        assertEquals(first.stamp+1,second.stamp)
+        assertEquals(592_000L,second.elapsedUs)
+        assertEquals(listOf(80_000L),waits)
+        ns=625_000_000
+        val third=clock.next()
+        assertFalse(third.collision)
+        assertEquals(4_000_000_000_625L,third.stamp)
+        assertEquals(1,waits.size)
+    }
+    @Test fun frameClockRechecksEarlyWakeAndMatchesEncodedTimestamp() {
+        var ns=0L
+        var wakes=0
+        val clock=PictureClock({ns},{if(wakes++>0) ns+=it},3_950_123_456_788L)
+        clock.next()
+        val tick=clock.next()
+        assertEquals(2,wakes)
+        val sample=SkydiveFrames.timedSample(ByteBuffer.wrap(byteArrayOf(0,0,1,101,1)),tick.stamp,tick.elapsedUs)
+        sample.position(23)
+        val seconds=sample.int.toLong() and 0xffffffffL
+        val millis=((sample.int.toLong() and 0xffffffffL)*1000) shr 32
+        assertEquals(tick.stamp,seconds*1000+millis)
+    }
     @Test fun timing() {
         val prefix = byteArrayOf(0,0,0,1,103,12,0,0,1,104,4)
         val slice = byteArrayOf(0,0,0,1,101,99,11)

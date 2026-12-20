@@ -28,13 +28,17 @@ class SkydiveWindows : AccessibilityService() {
         dismissEndAlert()
         binding = null
         instance = null
-        SkydiveForeground.active?.end()
+        SkydiveForeground.active?.end(cause = "Accessibility service disconnected")
         MainActivity.update()
         return super.onUnbind(intent)
     }
-    override fun onInterrupt() { SkydiveForeground.active?.end() }
+    override fun onInterrupt() { SkydiveForeground.active?.end(cause = "Accessibility service interrupted") }
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val active = SkydiveForeground.active ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            active.scrollSignal(event.windowId, event.eventTime, event.scrollDeltaX, event.scrollDeltaY)
+            return
+        }
         if (event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) active.interruptInput()
         active.observe()
     }

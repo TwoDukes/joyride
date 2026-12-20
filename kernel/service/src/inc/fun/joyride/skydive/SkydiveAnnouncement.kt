@@ -62,6 +62,7 @@ internal class SkydiveAnnouncement(context: Context, private val durationMs: Lon
         }
     }
 
+    var onDismissed: (() -> Unit)? = null
     private var fading = false
     private val expiry = Runnable { if (besideCursor) fadeOut() else dismiss() }
 
@@ -121,6 +122,7 @@ internal class SkydiveAnnouncement(context: Context, private val durationMs: Lon
         fading = false
         alpha = 1f
         words.text = null
+        onDismissed?.invoke()
     }
 
     override fun onDetachedFromWindow() {

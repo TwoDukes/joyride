@@ -1,6 +1,6 @@
 // Android end of a live computer-use session. The transport owns delivery and may
 // request one frame while executing a command. Never replay an input.
-import {InvalidCommand, commandEvents, desktopCommand, desktopInk, editorKey} from './commands.mjs';
+import {noteContext, traceGesture, InvalidCommand, commandEvents, desktopCommand, desktopInk, editorKey} from './commands.mjs';
 import timers from 'node:timers/promises';
 import timing from './timing.json' with {type:'json'};
 
@@ -12,7 +12,7 @@ function point(x, y, frame) {
 
 // DesktopCommandSyntax uses picture pixels. Keep Android-only gesture mapping
 // here so a transport cannot submit arbitrary device calls.
-function action(command, cursor, frame, wheel) {
+function action(command, cursor, frame, wheel, insetScroll) {
   if (typeof command !== 'string' || command.length > 8192 || /[\r\n]/.test(command))
     throw new InvalidCommand('Invalid command');
   const move = /^move\s*(\d+),(\d+)$/.exec(command);
@@ -35,6 +35,20 @@ function action(command, cursor, frame, wheel) {
     if ((!dx && !dy) || Math.abs(dx) >= frame.width || Math.abs(dy) >= frame.height)
       throw new InvalidCommand('Invalid scroll distance');
     if (wheel) return {method:'skydive_scroll', params:{...cursor, dx, dy}};
+    // Experiment: keep the pointer in the intended pane, shortening only
+    // the motion approaching an edge. Do not turn a tiny swipe into a tap.
+    if (insetScroll) {
+      const room = (p, delta, size) => !delta ? 1 :
+        ((delta < 0 ? p : size - 1 - p) - Math.ceil(.08 * size)) / Math.abs(delta);
+      const scale = Math.min(1, room(cursor.x, dx, frame.width), room(cursor.y, dy, frame.height));
+      const mx = Math.round(dx * scale), my = Math.round(dy * scale);
+      if (scale < 1 && (scale <= 0 || Math.hypot(mx, my) < 16)) {
+        traceGesture('scroll blocked near edge');
+        throw new InvalidCommand('Invalid scroll distance');
+      }
+      traceGesture(scale < 1 ? 'scroll shortened' : 'scroll unchanged');
+      return {method:'drag', params:{from_x:cursor.x, from_y:cursor.y, to_x:cursor.x+mx, to_y:cursor.y+my}};
+    }
     // Positive wheel deltas move the content down/right. Keep the swipe
     // inside the picture, shifting its origin near an edge if necessary.
     const start = (p,d,size) => Math.max(0, -d, Math.min(p, size - 1 - d));
@@ -72,7 +86,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
   const rpc = (method, params) => call('cua.call', {method, params:{...params, app}}, sessionId, threadId);
   let stopped, reading = false, acting = false, cursor, frame, stream_id, showCursor, foreground, wheel;
   let drag, edit, sleeping, modifierTimer, modifiers = [];
-  let liveVoice = false, ink = false;
+  let liveVoice = false, ink = false, insetScroll = false;
   let sequence = -1, refresh, inputEpoch = 0, lastStamp = -1, resample = false;
   const pictures = new Map();
   function endDrag() {
@@ -109,6 +123,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     foreground = state.foreground === true;
     liveVoice = foreground && state.live_voice === true;
     ink = foreground && state.ink === true;
+    insetScroll = foreground && state.inset === true;
     wheel = !foreground && state.wheel === true;
     signal?.throwIfAborted();
   } catch (error) { await stop(); throw error; }
@@ -132,10 +147,15 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
       if (image.unchanged) return image;
       const {frame_id, width, height} = image;
       const refreshed = image.sync_requested === true && (video || image.input_window !== frame?.input_window);
-      if (!Number.isSafeInteger(frame_id) || frame_id < (frame?.deviceFrame ?? -1) ||
-          (!keyFrame && !refreshed && frame_id === frame?.deviceFrame)
-          || !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
-          || !image.data || image.mimeType !== mimeType) throw Error('Invalid frame');
+      const invalid = !Number.isSafeInteger(frame_id) ? 1 :
+        frame_id < (frame?.deviceFrame ?? -1) ? 2 :
+        !keyFrame && !refreshed && frame_id === frame?.deviceFrame ? 3 :
+        !Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ? 4 :
+        !image.data ? 5 : image.mimeType !== mimeType ? 6 : 0;
+      if (invalid) {
+        noteContext('FRAME_INVALID',invalid);
+        throw Error('Invalid frame');
+      }
       // Android rotates the live projection in place and issues a new input
       // window. Only that boundary can authorize a change of picture coordinates.
       if (frame && (width !== frame.width || height !== frame.height) &&
@@ -193,7 +213,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     // A structured text command is one insertion, even across newlines.
     // Keep it out of the line-oriented local viewer's command parser.
     const op = phase && phase !== 'move' ? {cursor:origin} : typedText === undefined
-      ? action(command, origin, frame, wheel) : {method:'type_text', params:{text:typedText}};
+      ? action(command, origin, frame, wheel, insetScroll) : {method:'type_text', params:{text:typedText}};
     if (phase) {
       op.method = 'drag';
       op.params = {...op.cursor, gesture_id:drag.gesture_id, phase};
@@ -281,6 +301,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     if (!keyboard && body.type !== 'computer.text') edit = undefined;
     if (edit?.finished && body.type !== 'computer.release') edit = undefined;
     if (!pictures.has(input_video_capture_ntp_ms) && edit?.stamp !== input_video_capture_ntp_ms) {
+      traceGesture('skip: picture expired');
       events.interrupt();
       return {interrupted:true};
     }
@@ -342,8 +363,10 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     if (body.type === 'computer.ink' || body.type === 'computer.annotations.clear') {
       if (!ink) throw new InvalidCommand('No ink surface');
       const picture = pictures.get(input_video_capture_ntp_ms);
-      const shown = await rpc('skydive_ink', {stream_id, input_window:picture.input_window,
-        ...desktopInk(body, picture)});
+      const op = desktopInk(body, picture);
+      const shown = await rpc('skydive_ink', {stream_id, input_window:picture.input_window, ...op});
+      // A failed selection cannot authorize dependent drag or deletion commands.
+      if (op.inkOp && shown !== true) events.interrupt();
       return {interrupted:shown !== true};
     }
     if (body.type === 'computer.label') {
@@ -386,14 +409,20 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
       const {type, name} = args[0];
       const kind = ['computer.click','computer.press','computer.scroll','computer.hotkey','computer.move',
         'computer.drag','computer.release','computer.text','computer.wait','computer.sleep','computer.hold',
-        'computer.inspect','computer.confirm','computer.double_click'].includes(type) ? type : 'other';
-      const reason = kind === 'computer.scroll'
+        'computer.inspect','computer.confirm','computer.double_click','computer.ink','computer.annotations.clear'].includes(type) ? type : 'other';
+      const inkReasons = new Map([['Invalid ink point','point'],['Invalid ink text','text'],
+        ['Unsupported ink','tool/shape'],['No ink surface','no surface']]);
+      const reason = kind === 'computer.ink' ?
+        (error.message === 'Unsupported ink' && ['eraser','selection'].includes(args[0].tool)
+          ? args[0].tool : inkReasons.get(error.message) ?? 'state')
+        : kind === 'computer.scroll'
         ? (error.message === 'Invalid scroll distance' ? 'distance' : 'fields')
         : kind === 'computer.hotkey' && ['spotlight','copy','paste','select_all','back'].includes(name) ? name : '';
       if (!modifiers.length && type === 'computer.hold') {
         pictures.clear();
         inputEpoch++;
       }
+      traceGesture(kind + (reason ? ' ' + reason : '') + ' rejected');
       console.error('Skydive rejected command:', kind, reason);
       events.interrupt();
       return {invalid:true};

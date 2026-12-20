@@ -1,6 +1,7 @@
 // Typed, fresh-session subset of SkydiveTransceiver. No account, network,
 // history, microphone or device access here. A session ID binds two replies
 // from the same peer. It does not authenticate the signaling service.
+import {noteContext} from './commands.mjs';
 import {randomUUID} from 'node:crypto';
 import timing from './timing.json' with {type:'json'};
 
@@ -29,6 +30,37 @@ function validate(instruction) {
 // only recognized categories and names of fields this client constructs.
 function serviceError(event, beforeCreation) {
   const {code, message} = event.error ?? event;
+  // Never copy free text, values, unknown field names, or request identifiers.
+  const fields = [event.error?.param, event.error?.field, event.param, event.field,
+    event.error?.type, code, message, event.error].filter(v => typeof v === 'string')
+    .map(v => v.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+  const known = ['history', 'state snapshot', 'state revision', 'retention days', 'remaining items',
+    'resume','next task id','deferred tasks','deferred files','visible count','submission ids',
+    'wire bytes','last update id','ids','tasks','files','items',
+    'checkpoint','version','memory','snapshot','revision','model','platform','input','audio','video','transport'];
+  const kinds = ['unsupported','unknown','unexpected','invalid','missing','required','forbidden',
+    'unrecognized','not allowed','not enabled','unavailable','quota','rate limit','server error',
+    'empty','expected','positive','minimum','not permitted','extra'];
+  // Match phrases within one value only. Consume a matched compound before
+  // checking individual words, so deferred_tasks does not also report tasks.
+  function reportTerms(words, prefix, limit) {
+    const allowed = new Set(words);
+    const found = new Set();
+    for (const tokens of fields) {
+      for (let i=0; i<tokens.length && found.size<limit; i++) {
+        for (let n=Math.min(3,tokens.length-i); n>0; n--) {
+          const name=tokens.slice(i,i+n).join(' ');
+          if (!allowed.has(name)) continue;
+          found.add(name);
+          i+=n-1;
+          break;
+        }
+      }
+    }
+    for (const name of found) noteContext(prefix+name.replace(/ /g,'_').toUpperCase());
+  }
+  reportTerms(known,'FIELD_',6);
+  reportTerms(kinds,'ISSUE_',4);
   const reason = [code, message, event.error].filter(v => typeof v === 'string').join(' ').toLowerCase();
   const terms = reason.split(/[^a-z]+/);
   const categories = [
@@ -47,13 +79,46 @@ function serviceError(event, beforeCreation) {
   return error;
 }
 
-export function typedSession({instruction, voice = false, send, ready, close, commands, redirect, linkChanged, onStage, onLabel}) {
+export function typedSession({instruction, voice = false, send, ready, close, commands, redirect, linkChanged, onStage, onLabel, memory, probe = false}) {
   if (!voice) validate(instruction);
   else if (instruction !== undefined) throw Error('Voice requires an empty initial instruction');
   let id, receipt, active = false, ended = false, disconnected = false;
   // Each result has its own client event ID. Its acknowledgement
   // must never satisfy a text submission, even while steering.
   const results = new Set();
+  let partial = false, sawTelemetry = false, sawTotals = false;
+  let lastWindow, lastRevision;
+  function observe(meta) {
+    if (!meta) return;
+    const w = meta.window_index, r = meta.state_revision;
+    if (Number.isSafeInteger(w) && w >= 0 && w !== lastWindow) {
+      noteContext(lastWindow === undefined ? 'WINDOW' : 'WINDOW_CHANGED',w);
+      lastWindow = w;
+    }
+    if (Number.isSafeInteger(r) && r >= 0 && r !== lastRevision) {
+      noteContext('REVISION',r);
+      lastRevision = r;
+    }
+  }
+  function receiveUpdate(event) {
+    if (!memory) throw Error('Unsupported Skydive event');
+    let result;
+    try { result = JSON.parse(commitMemory(JSON.stringify(event))); }
+    catch { throw Error('Memory malformed'); }
+    if (result.partial === true) {
+      if (!partial) noteContext('CHUNK');
+      partial = true;
+      return;
+    }
+    partial = false;
+    if (!Number.isSafeInteger(result.revision) || result.revision < 0 ||
+        typeof result.update_id !== 'string' || !['committed','rejected'].includes(result.outcome))
+      throw Error('Memory malformed');
+    send({type:'memory.updated',event_id:randomUUID(),...result});
+    if (result.outcome !== 'committed')
+      throw Error(result.reason === 'revision_conflict' ? 'Memory conflict' : 'Memory storage');
+    noteContext('SAVED',result.revision);
+  }
   function sendResult(body) {
     const event_id = randomUUID();
     results.add(event_id);
@@ -84,7 +149,10 @@ export function typedSession({instruction, voice = false, send, ready, close, co
     } else if (state === 'disconnected' && active && !receipt) {
       if (disconnected) return;
       disconnected = true;
-      reconnect = Promise.withResolvers();
+      // The embedded JS engine may predate Promise.withResolvers.
+      let resolve;
+      const promise = new Promise(done => { resolve = done; });
+      reconnect = {promise, resolve};
       timeout = deadline('Skydive peer disconnected');
       linkChanged(false);
     } else if (['failed','disconnected','closed'].includes(state)) {
@@ -147,20 +215,58 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       if (typeof data !== 'string' || Buffer.byteLength(data) > 65536) throw Error('Invalid Skydive event');
       let event;
       try { event = JSON.parse(data); } catch { throw Error('Invalid Skydive JSON'); }
+      const kind = ['session.created','input.accepted','telemetry.frame','computer.commands',
+        'computer.label.updated','computer.safety.started','computer.safety.finished','memory.update',
+        'tool.call','error','closed'].indexOf(event?.type);
+      noteContext('RX',kind + 1);
       if (event?.type === 'error') throw serviceError(event, !active && !receipt);
       if (event?.type === 'closed') {
         if (!active || event.reason !== 'server_closed') throw Error('Unexpected Skydive closure');
         stop();
-        close();
+        close(undefined, "SERVER_CLOSED");
         return;
       }
       if (!id) throw Error('Skydive answer required');
       if (event?.type === 'session.created') {
-        if (active || receipt || event.session?.id !== id) throw Error('Skydive session mismatch');
+        noteContext('CREATED');
+        if (active || receipt || event.session?.id !== id) {
+          noteContext(event.session?.id === id ? 'DUPLICATE' : 'ID_MISMATCH');
+          throw Error('Skydive session mismatch');
+        }
+        observe(event.session);
+        if (event.session.history != null) noteContext('HISTORY');
+        if (memory) {
+          const history = event.session.history;
+          const identity = history?.id === memory.id && history?.number === memory.number;
+          // A checkpoint has no full snapshot to fall back on. Require all descriptor
+          // fields, including presence or absence of the optional sequence.
+          const resume = memory.resume === true;
+          const fields = ['resume','retention_days','remaining_items','last_item_sequence'];
+          const mismatch = identity && resume ? fields.findIndex(k => history[k] !== memory[k]) : -1;
+          const sameHistory = identity && mismatch === -1;
+          if (mismatch !== -1) noteContext('DESCRIPTOR_MISMATCH',mismatch);
+          const sameRevision = event.session.state_revision === memory.revision;
+          if (!sameHistory) noteContext(history == null ? 'NO_HISTORY' : 'WRONG_HISTORY');
+          if (!sameRevision) noteContext(event.session.state_revision == null ? 'NO_REVISION' : 'WRONG_REVISION');
+          const matched = voice && sameHistory && sameRevision;
+          if (probe) noteContext(matched ? 'TEST_MATCH' : 'TEST_UNCONFIRMED',memory.revision);
+          else {
+            if (!matched) throw Error('Memory unconfirmed');
+            noteContext(resume ? 'CHECKPOINT_MATCH' : memory.revision === 0 ? 'ACCEPTED' : 'RESTORED',memory.revision);
+          }
+        }
+        if (probe) {
+          stop();
+          try { send({type:'session.close',event_id:randomUUID()}); } catch {}
+          close(undefined, 'PROBE_CREATED');
+          return;
+        }
         if (voice) {
           clearTimeout(timeout);
           active = true;
-          ready();
+          // Only forward a fixed category from a matching created event.
+          const model = event.session.model;
+          ready(model == null ? '' : model === 'sd-ultrafast' || model === 'sd-fast' ? model : 'other');
           return;
         }
         submit(instruction);
@@ -193,7 +299,23 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       }
       if (!active)
         throw Error('Skydive instruction not accepted');
-      if (event?.type === 'telemetry.frame') return;
+      if (event?.type === 'telemetry.frame') {
+        if (!sawTelemetry) { noteContext('TELEMETRY'); sawTelemetry = true; }
+        if (!sawTotals && (event.frame_token_totals || event.token_totals)) {
+          noteContext('TOTALS'); sawTotals = true;
+        }
+        observe(event); observe(event.metrics?.engine);
+        return;
+      }
+      if (event?.type === 'memory.update') {
+        if (!memory) noteContext('UNREQUESTED');
+        return receiveUpdate(event);
+      }
+      if (event?.type === 'memory.history.request' || event?.type?.startsWith?.('memory.attachment.')) {
+        noteContext('ARCHIVE');
+        throw Error(memory ? 'Memory archive' : 'Unsupported Skydive event');
+      }
+      if (partial && event?.type === 'computer.commands') throw Error('Memory incomplete');
       if (event?.type === 'computer.label.updated') {
         const label = event.label?.text ?? event.label ?? event.text;
         if (!receipt && !disconnected && typeof label === 'string' && label.trim() && label.length <= 8192)
@@ -213,8 +335,14 @@ export function typedSession({instruction, voice = false, send, ready, close, co
         if (result.status === 'skipped') onStage?.('skipped');
         sendResult({type:'computer.command.results', results:[result], held_modifiers:[]});
         if (terminal) {
+          // Match the actual terminal acknowledgement. A preview, cancelled
+          // command or different command in the batch cannot label this exit.
+          const type = Array.isArray(event.updates) && result.status === 'succeeded'
+            ? event.updates.find(u => u?.op === 'ready' && u.command_id === result.command_id)?.command?.type
+            : undefined;
           disconnect();
-          close();
+          close(undefined, type === 'computer.hangup' ? 'HANGUP' :
+            type === 'computer.stop' ? 'STOP_COMMAND' : 'FINISHED');
         }
       }, Boolean(receipt) || disconnected);
     } catch (error) {
