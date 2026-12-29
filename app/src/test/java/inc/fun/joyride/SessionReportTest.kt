@@ -5,6 +5,41 @@ import org.junit.Test
 
 class SessionReportTest {
     private val initial = SessionReport(1000L, "No local timer")
+    @Test fun defaultNoteUsesRealRevisionAndNeverDependsOnEndReason() {
+        val request=SessionNote.requested(true,false,false)
+        assertTrue(request)
+        assertEquals(SessionNote.TEXT,SessionNote.message(request,1))
+        assertEquals(SessionNote.TEXT,SessionNote.message(request,25000))
+        assertNull(SessionNote.message(request,0))
+        assertNull(SessionNote.message(request,null))
+        assertTrue(SessionNote.TEXT.contains("Wait for my next instruction"))
+        assertFalse(SessionNote.TEXT.contains("My previous request to hang up"))
+    }
+    @Test fun noteOverrideAppliesToOneRestoredCallOnly() {
+        assertFalse(SessionNote.requested(true,false,false,once=false))
+        assertTrue(SessionNote.requested(true,false,false))
+        assertTrue(SessionNote.requested(true,false,false,automatic=false,once=true))
+        assertFalse(SessionNote.requested(true,false,false,automatic=false))
+        assertNull(SessionNote.message(false,25000))
+    }
+    @Test fun exclusionsBeatEvenAnExplicitNote() {
+        for(mode in listOf<Boolean?>(null,true,false)) {
+            assertFalse(SessionNote.requested(false,false,false,once=mode))
+            assertFalse(SessionNote.requested(true,true,false,once=mode))
+            assertFalse(SessionNote.requested(true,false,true,once=mode))
+        }
+    }
+    @Test fun noteReceiptSurvivesLongHistoryAndKeepsTextOutOfDiagnostics() {
+        val log=ContextLog(false,true)
+        log.event(1,"NOTE_SENT")
+        assertTrue(log.summary().contains("receipt pending"))
+        log.event(2,"NOTE_ACCEPTED")
+        repeat(50) { log.event(3L+it,"SAVED",100L+it) }
+        assertTrue(log.summary().contains("New call note · input receipt matched"))
+        assertFalse(log.summary().contains("receipt pending"))
+        assertFalse(log.summary().contains(SessionNote.TEXT))
+    }
+
     @Test fun noFabricatedCauseAfterAbruptTermination() {
         val report = SessionReport.decode(SessionReport.encode(listOf(initial))).single()
         assertNull(report.end)

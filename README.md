@@ -1,66 +1,48 @@
-# <img src="docs/icon.svg" width="38" height="38" alt=""> Joyride for Android · experimental
+# Joyride Community
 
-This fork of [fundotinc/joyride](https://github.com/fundotinc/joyride) explores a practical question. **Can Skydive pick up an unfinished task on Android after a call ends?** It also adds controls for editing on-screen drawings, choosing when a call stops, and finding out why it ended.
+Talk to Skydive while it helps you use your Android phone. Ask it to point something out, draw on screen or operate an app with you. This is an unofficial fork of [Joyride](https://github.com/fundotinc/joyride) by fun.inc, independent of OpenAI.
 
-**Build 36 · 5.5.7 · source only** · [Memory design](docs/memory.md) · [Device tests](DIAGNOSTICS.md) · [Build instructions](#build-and-run)
+**Version 1.0.0 · Android 13+ · ARM64**
+Your ChatGPT account needs Skydive access. The app does not include an account, subscription or credits.
 
-This branch preserves the tested [v0.1.18 base](https://github.com/fundotinc/joyride/tree/v0.1.18). [`main`](https://github.com/TwoDukes/joyride/tree/main) follows upstream separately. Upstream APKs do not include these experiments.
+## Get started
 
-## What's working and what's still open
+1. Extract the installer ZIP and open the APK on your phone. Only install a copy from a source you trust.
+2. Open **Joyride Community** and sign in with your own account in the browser.
+3. Follow the app’s setup to enable **Joyride Community Controls** in Android Accessibility. This lets it inspect the active window, tap, swipe and type for you.
+4. Tap **Start**, allow microphone access and approve screen sharing. Try asking “Point to the clock without tapping anything.”
+5. Tap **Stop**, use the session notification or lock your phone when done. Check that screen sharing has stopped.
 
-| Area | Progress |
-| --- | --- |
-| Task memory | A phone test confirmed that the service accepted an initial snapshot and sent updates that Android saved. The app keeps an encrypted checkpoint and a journal of edits. Memory is off by default. |
-| Resume across calls | **Ready for device testing.** A one-time action offers the previous history ID and revision without resending the full snapshot. A successful handshake and actual recall are separate checks. |
-| Large histories | [Offline prototype](scripts/archive_lab.py) with 7,500 synthetic records. The Android client still stops on archive or attachment requests. |
-| Annotations | Erase individual marks, select and move drawings, or delete a caption. Text fades after five seconds by default. Drawings have no expiry timer. The Edit/Clear toolbar is optional. |
-| Session controls | Save a 10, 20, 30 or 60 minute limit, or choose Infinite. Screen-off and lock still end sharing. The widget and Quick Settings tile use the saved duration. |
-| Diagnostics | Inspect stop reasons, frame timing and gesture results. Mark the moment a task is forgotten from the notification and check for a change in the session window or revision. |
+Calls share your screen and microphone with OpenAI and can use credits. Close private content before starting and supervise every action. Avoid showing passwords, payment details and private notifications.
 
-## Try the memory experiment
+## Everyday controls
 
-Use a harmless task and a screen that doesn't display the answer. For example, invent a name for a fictional project and choose the next action for it.
+- **Memory** starts off. Turn it on to let Skydive pick up earlier conversations. Skydive can request all eligible saved history. [Storage and privacy](docs/memory.md)
+- **Session length** defaults to ten minutes. Choose another duration or allow a call to run until you stop it or lock the phone. A service can still end a call earlier.
+- **Controls & drawing** sets caption lifetime, drawing limits, gesture options and a small optional editing toolbar.
+- **Recent sessions** shows the last ten calls with durations and end reasons.
+- **Setup & account** lets you add a home screen widget or Quick Settings tile, replay setup or sign out.
 
-1. Open **⋯ → Native memory** and enable it. Set **Context diagnostics** to **Log only**. Tap **Start**, discuss the task, then stop manually. In **Session history**, look for a matched revision and a new save.
-2. Within eight hours, choose **⋯ → Resume last history once**. Ask “What did we name the project, and what was the next step?” Record what Skydive recalls before giving any hints.
-3. Stop and check **Session history → Copy latest**. Compare `Memory checkpoint matched rN` with the last saved revision of the first call. Check whether the second call saved another update.
+## Verify an installer
 
-If the checkpoint is rejected, the app stops startup. Regular **Start** offers a full snapshot under a new history ID when memory is enabled. There is no automatic retry. For sudden context loss during a running call, use the [Lost context marker](DIAGNOSTICS.md#mark-a-lapse-during-a-call).
+The release package is `inc.fun.joyride.community`. Its public signing certificate SHA-256 fingerprint is
 
-## Before sharing your screen
+```
+bd3585b52a8b09cf1498e5087fbce7de77fc61834c7daa0b3bfb276bdcf205c0
+```
 
-This is an unofficial client. During a live call it shares the screen and microphone with OpenAI and can perform actions through Android Accessibility. Use a test screen, supervise actions, and tap **Stop** in the app or tap the ongoing notification to end sharing. Service access and usage charges may apply. Infinite removes the local timer and can consume credits while the device stays awake.
+Run `apksigner verify --print-certs Joyride-Community-1.0.0.apk` with Android SDK Build Tools to compare the certificate. Community installs separately from other editions. Keep it installed when updating to retain local memory.
 
-With memory enabled, regular voice starts including the widget and tile send saved task state to Skydive. That state may contain private text, actions and task files. **Disable** keeps the local copy. **Erase** deletes it and disables memory. Session and gesture reports are separate. Review them before sharing.
+## Build from source
 
-## Build and run
-
-Use JDK 21, Android SDK 37, Build Tools 37.0.0 and Node.js 24+. Set `JAVA_HOME` and `ANDROID_HOME`. The app targets ARM64 devices running Android 13 or newer.
+Use JDK 21, Android SDK platform 37.0, Build Tools 37.0.0 and Node.js 24 or later. Set `JAVA_HOME` and `ANDROID_HOME`.
 
 ```sh
-git clone --branch experimental https://github.com/TwoDukes/joyride.git
+git clone --branch community --single-branch https://github.com/TwoDukes/joyride.git
 cd joyride
-./gradlew :app:assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./scripts/release.sh
 ```
 
-Open **Joyride Development**, sign in with ChatGPT, and enable **Joyride Development Controls** in Accessibility. Tap **Start** and approve Android's sharing prompts. Debug builds have a separate app ID and data store. The [release script](scripts/release.sh) produces an unsigned APK. No signing keys or prebuilt APKs are included.
+The release script runs tests and lint and produces an **unsigned** APK. The release key is private. For local testing, run `./gradlew :app:assembleDebug` to build a separately identified development app.
 
-### Local checks
-
-```sh
-node --test tests/*.test.mjs
-./gradlew :app:testDebugUnitTest
-python3 scripts/archive_lab.py  # Python 3.10+, synthetic data only
-```
-
-Build 36 passed 177 JavaScript and 97 JVM tests. The offline paging lab adds four tests. These checks cover local behavior. Live checkpoint compatibility and reliable recall still need device results.
-
-## Upstream contributions
-
-Two focused fixes have separate pull requests against upstream. The implementations there target the newer codebase.
-
-- [#31 · Render named orange consistently for pens and captions](https://github.com/fundotinc/joyride/pull/31)
-- [#32 · Keep picture IDs distinct during H.264 encoder bursts](https://github.com/fundotinc/joyride/pull/32)
-
-Based on Joyride by Thomas Dimson and contributors. [MIT license](LICENSE). This fork is independent of OpenAI.
+[MIT license](LICENSE) · Original project by Thomas Dimson and contributors.

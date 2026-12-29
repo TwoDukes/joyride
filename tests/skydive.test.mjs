@@ -1813,3 +1813,95 @@ test('inset mode rejects a near-edge tap instead of retrying a short swipe', asy
   assert.ok(!calls.some(c=>['drag','click'].includes(c.op)));
   await stream.stop();
 });
+
+function splitLive(first, enabled=true) {
+  let count=0, generation=7;
+  return live({
+    skydive_open:()=>({app:'org.example',stream_id:'voice',foreground:true,live_voice:true,pairTaps:enabled}),
+    skydive_frame:()=>video(++count,generation++),
+    click:()=>count && first.promise
+  });
+}
+
+test('an opt-in overlapping left tap waits for completion and a 60ms gap, once',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  for(const offset of [0,6,13,27]) {
+    const gate=Promise.withResolvers();
+    const {stream,calls}=await splitLive(gate);
+    await stream.next({video:true});
+    const reports=[];
+    const report=r=>reports.push(r);
+    const pending=stream.receive(commands(0,ready('aim',move(50,90)),ready('first',click)),report);
+    await new Promise(setImmediate);
+    const taps=()=>calls.filter(c=>c.op==='click');
+    assert.equal(taps().length,1);
+    t.mock.timers.tick(offset);
+    const second=stream.receive(commands(1,ready('second',click)),report);
+    const third=stream.receive(commands(2,ready('third',click)),report);
+    t.mock.timers.tick(47-offset);
+    gate.resolve(true);
+    await new Promise(setImmediate);
+    assert.deepEqual(reports.map(r=>r.command_id),['aim','first']);
+    t.mock.timers.tick(59);
+    assert.equal(taps().length,1);
+    t.mock.timers.tick(1);
+    await Promise.all([pending,second,third]);
+    assert.deepEqual(reports.map(r=>r.command_id),['aim','first','second','third']);
+    assert.deepEqual(reports.map(r=>r.status),['succeeded','succeeded','succeeded','skipped']);
+    assert.equal(taps().length,2);
+    assert.deepEqual(taps()[1].params,taps()[0].params);
+    const spent=await stream.receive(commands(3,ready('fourth',click)));
+    assert.equal(spent.results[0].code,'stale_context');
+    assert.equal(taps().length,2);
+    await stream.stop();
+  }
+});
+
+test('split tap cancels on a failed first tap, input changes or delays',async t=>{
+  t.mock.timers.enable({apis:['setTimeout','Date']});
+  for (const mode of ['reject','redirect','window','safety','voiceStop','slow','late','steerInGap','stopInGap']) {
+    const gate=Promise.withResolvers();
+    const {stream,calls}=await splitLive(gate);
+    await stream.next({video:true});
+    await stream.receive(commands(0,ready('aim',move(50,90))));
+    const pending=stream.receive(commands(1,ready('first',click)));
+    await new Promise(setImmediate);
+    const second=stream.receive(commands(2,ready('second',click)));
+    await new Promise(setImmediate);
+    if(mode==='redirect') stream.redirect();
+    if(mode==='window') await stream.next({video:true});
+    if(mode==='safety') await stream.receive({type:'computer.safety.started',check_id:'safe'});
+    if(mode==='voiceStop') await stream.receive(commands(3,ready('stop',{type:'computer.stop'})));
+    t.mock.timers.tick(mode==='slow'?1525:46);
+    gate.resolve(mode!=='reject');
+    await new Promise(setImmediate);
+    if(mode==='steerInGap') stream.redirect();
+    if(mode==='stopInGap') await stream.stop();
+    t.mock.timers.tick(mode==='late'?180:60);
+    const [,result]=await Promise.all([pending,second]);
+    assert.deepEqual(result.results,[{command_id:'second',status:'skipped',code:'stale_context'}],mode);
+    assert.equal(calls.filter(c=>c.op==='click').length,1,mode);
+    await stream.stop();
+  }
+});
+
+test('a split pair cannot cross frames, intervening input, malformed clicks or a completed batch',async()=>{
+  for (const mode of ['off','frame','button','coords','move','finished','multiple']) {
+    const gate=Promise.withResolvers();
+    const {stream,calls}=await splitLive(gate,mode!=='off');
+    await stream.next({video:true});
+    const first=stream.receive(commands(0,ready('aim',move(12,9)),ready('first',click)));
+    await new Promise(setImmediate);
+    let seq=1;
+    if(mode==='finished') {gate.resolve(true);await first;}
+    if(mode==='move') await stream.receive(commands(seq++,ready('other',move(30,100))));
+    const candidate=mode==='button'?{...click,button:'right'}:mode==='coords'?{...click,x:30}:click;
+    const second=stream.receive(commands(seq,ready('second',candidate,mode==='frame'?2:1),
+      ...(mode==='multiple'?[ready('third',click)]:[])));
+    gate.resolve(true);
+    const [,result]=await Promise.all([first,second]);
+    assert.equal(result.results[0].code,'stale_context',mode);
+    assert.equal(calls.filter(c=>c.op==='click').length,1,mode);
+    await stream.stop();
+  }
+});

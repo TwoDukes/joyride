@@ -44,13 +44,19 @@ internal class SkydiveCalls(
         MEMORY_CONFLICT("Memory revision conflict"),
         MEMORY_STORAGE("Memory update could not be saved"),
         MEMORY_VALIDATION("Memory update failed validation"),
+        MEMORY_BACKLOG("Memory save queue full"),
         MEMORY_LIMIT("Memory update exceeded local limits"),
-        MEMORY_ARCHIVE("Unsupported memory archive transfer"),
+        STARTUP_LIMIT("Startup data full · Start fresh once keeps saved memory"),
+        TASK_LIMIT("Task count full · Start fresh once keeps saved memory"),
+        FILE_LIMIT("File count full · Start fresh once keeps saved memory"),
+        MEMORY_ARCHIVE("History page request or transfer unsupported"),
+        MEMORY_TIMEOUT("History transfer timed out"),
         MEMORY_INVALID("Invalid or incomplete memory update"),
         COMMAND_LIMIT("Command tracking limit reached"),
         UNSUPPORTED_EVENT("Unsupported session event"),
         SERVICE_ERROR("Skydive reported an error")
     }
+    @Volatile var pageSender:((Int,Boolean)->Boolean)? = null
     @Volatile var memory: MemoryState? = null
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "Skydive-protocol") }.asCoroutineDispatcher()
     private val scope = CoroutineScope(worker + SupervisorJob())
@@ -66,36 +72,33 @@ internal class SkydiveCalls(
             try {
                 val engine = QuickJs.create(worker)
                 js = engine
-                // Only fixed labels from the local decoder, never raw wire data.
-                engine.function("gestureTrace") { args ->
-                    val line = args[0] as String
-                    if (!closed && line.length <= 64) main.post {
-                        if (!closed) (context as? SkydiveForeground)?.diagnostic(line)
-                    }
-                    Unit
+                // JS permits only one outstanding write. No engine objects cross
+                // the IO boundary. Replies re-enter through the normal serial pump.
+                engine.function("sendHistoryPage") { args ->
+                    val index=(args[0] as Number).toInt()
+                    val binary=args.getOrNull(1) as? Boolean
+                    if (closed || binary == null) false else pageSender?.invoke(index,binary) == true
                 }
                 engine.function("commitMemory") { args ->
-                    if (closed) "" else try {
-                        memory?.let { store ->
-                            val started=System.nanoTime()
-                            val before=store.revision
-                            val receipt=store.process(JSONObject(args[0] as String))
-                            if (store.revision>before) {
-                                val usage=store.usage
-                                val elapsed=(System.nanoTime()-started)/1_000_000L
-                                main.post { if(!closed) (context as? SkydiveForeground)?.memoryUsage(usage,elapsed) }
-                            }
-                            receipt.toString()
-                        } ?: ""
-                    } catch (_: Exception) { "" }
-                }
-                engine.function("contextTrace") { args ->
-                    val tag = args[0] as String
-                    val n = (args.getOrNull(1) as? Number)?.toLong() ?: -1L
-                    if (!closed) main.post {
-                        if (!closed) (context as? SkydiveForeground)?.event(tag,n)
+                    val raw = args[0] as String
+                    val id = (args[1] as Number).toLong()
+                    val store = memory
+                    if (closed || store == null) false else {
+                        scope.launch(Dispatchers.IO) write@{
+                            if (closed) return@write
+                            val result = try {
+                                val before = store.revision
+                                val receipt = store.process(JSONObject(raw))
+                                if (store.revision > before) {
+                                    val usage = store.usage
+                                    main.post { if (!closed) (context as? SkydiveForeground)?.memoryUsage(usage) }
+                                }
+                                receipt.toString()
+                            } catch (_: Exception) { "" }
+                            if (!closed) post("reply",result,id)
+                        }
+                        true
                     }
-                    Unit
                 }
                 engine.function("randomUUID") { UUID.randomUUID().toString() }
                 engine.function("takeMessage") { current }
@@ -113,11 +116,13 @@ internal class SkydiveCalls(
                     val reason=when {
                         failure==null || outcome!=Outcome.MEMORY_STORAGE -> outcome
                         failure.issue.storage -> Outcome.MEMORY_STORAGE
+                        failure.issue==MemoryIssue.STARTUP_LIMIT -> Outcome.STARTUP_LIMIT
+                        failure.issue==MemoryIssue.TASK_LIMIT -> Outcome.TASK_LIMIT
+                        failure.issue==MemoryIssue.FILE_LIMIT -> Outcome.FILE_LIMIT
                         failure.issue in setOf(MemoryIssue.SIZE,MemoryIssue.ROW_LIMIT) -> Outcome.MEMORY_LIMIT
                         else -> Outcome.MEMORY_VALIDATION
                     }
                     if (!closed) main.post {
-                        if (!closed && failure!=null) (context as? SkydiveForeground)?.memoryFailure(failure)
                         end(reason)
                     }
                     Unit
@@ -178,6 +183,7 @@ internal class SkydiveCalls(
 
     override fun close() {
         closed = true
+        pageSender = null
         scope.launch {
             alarms.values.forEach { main.removeCallbacks(it) }
             js?.close()

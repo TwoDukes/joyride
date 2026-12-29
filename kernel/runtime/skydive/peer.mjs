@@ -50,7 +50,9 @@ function finish(error, origin) {
     else if (message === 'Safety check did not allow execution') cause = error.safety ?? 'SAFETY_STOP';
     else if (message === 'Memory unconfirmed') cause = 'MEMORY_UNCONFIRMED';
     else if (message === 'Memory conflict') cause = 'MEMORY_CONFLICT';
+    else if (message === 'Memory backlog') cause = 'MEMORY_BACKLOG';
     else if (message === 'Memory storage') cause = 'MEMORY_STORAGE';
+    else if (message === 'History transfer timeout') cause = 'MEMORY_TIMEOUT';
     else if (message === 'Memory archive') cause = 'MEMORY_ARCHIVE';
     else if (message === 'Memory incomplete' || message === 'Memory malformed') cause = 'MEMORY_INVALID';
     else if (message === 'Unexpected Skydive closure') cause = 'UNEXPECTED_CLOSE';
@@ -65,7 +67,7 @@ function call(_, {method, params}) {
   if (method === 'skydive_frame') return Promise.resolve(picture);
   if (method === 'skydive_key_frame' || method === 'skydive_stop') return Promise.resolve(true);
   if (method === 'skydive_open') return Promise.resolve({
-    app:'phone', stream_id:randomUUID(), cursor:true, foreground:true, live_voice:voice, ink, inset,
+    app:'phone', stream_id:randomUUID(), cursor:true, foreground:true, live_voice:voice, ink, inset, pairTaps, rapidInput,
   });
   const id = ++serial;
   return new Promise(resolve => {
@@ -73,14 +75,28 @@ function call(_, {method, params}) {
     dispatch(id, method, JSON.stringify(params));
   });
 }
-let voice, ink, inset, frameConfirmed = false;
+function saveMemory(data) {
+  const id = ++serial;
+  return new Promise((resolve, reject) => {
+    pending.set(id, resolve);
+    try {
+      if (commitMemory(data, id) !== true) throw Error('Memory storage');
+    } catch (e) {
+      pending.delete(id);
+      reject(e);
+    }
+  });
+}
+let voice, ink, inset, pairTaps, rapidInput, frameConfirmed = false;
 async function start(config) {
   inset = config.inset === true;
+  pairTaps = config.pairTaps === true;
   ink = config.ink === true;
   voice = config.task === '';
+  rapidInput = voice && config.rapidInput === true;
   stream = await openSkydive('phone', call, undefined, {sessionId:randomUUID()}, finish);
   session = typedSession({
-    voice, memory:config.memory, probe:config.probe === true, instruction:voice ? undefined : config.task,
+    voice, saveMemory, newCallNote:config.newCallNote, pageCount:config.pageCount, trialChunks:config.trialChunks, memory:config.memory, probe:config.probe === true, instruction:voice ? undefined : config.task,
     send:event => sendMessage(JSON.stringify(event)), ready:activate, close:finish,
     redirect:stream.redirect, linkChanged:() => stream.redirect({forgetPictures:true}),
     commands:stream.receive, onLabel:stream.announce,
@@ -90,6 +106,7 @@ async function start(config) {
 async function receiveNative({type, value, id}) {
   if (type === 'start') return start(value);
   if (type === 'link') return session.connection(value);
+  if (type === 'historyDrained') return session.historyDrained();
   if (type === 'alarm') {
     const fn = alarms.get(id);
     alarms.delete(id);

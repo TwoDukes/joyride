@@ -89,11 +89,21 @@ class SessionAndInkTest {
         assertArrayEquals(floatArrayOf(35f,50f,75f,50f),scene.marks[1].path,0.001f)
     }
 
+    @Test fun captionsDoNotPreventSplittingLines() {
+        val ink=InkScene<String>(true,strokeLimit=64)
+        ink.stroke(pen,2f,"red",123L) { "red" }
+        repeat(64) { ink.caption(InkBox(160f,60f,190f,80f),"note",100L) }
+        assertEquals("erased 1",ink.edit("erase",vertical,3f,page))
+        assertEquals(66,ink.marks.size)
+        assertEquals(64,ink.marks.count { it.caption })
+    }
+
     @Test fun noCollateralDamageWhenOutOfRoom() {
-        stroke()
-        repeat(63) { scene.caption(InkBox(160f,60f,190f,80f),"note",100L) }
+        val scene=InkScene<String>(true,strokeLimit=64,protect=false)
+        scene.stroke(pen,2f,"red",123L) { "red" }
+        repeat(63) { scene.stroke(floatArrayOf(180f,80f),1f,"dot",100L) }
         val original = scene.marks.toList()
-        assertEquals("path too complex",scene.edit("erase",vertical,3f,page))
+        assertEquals("split exceeds drawing limit",scene.edit("erase",vertical,3f,page))
         assertEquals(original,scene.marks)
     }
 }

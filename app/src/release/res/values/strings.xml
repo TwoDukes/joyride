@@ -1,9 +1,14 @@
 <resources>
-    <string name="app_name" translatable="false">Joyride Personal</string>
-    <string name="controls_name">Joyride Personal Controls</string>
-    <string name="widget_name">Start Joyride Personal</string>
-    <string name="widget_description">Start a Joyride Personal call with your saved session length.</string>
-    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Joyride Personal → Start Joyride Personal.</string>
-    <string name="tile_already_added">Joyride Personal is already in Quick Settings.</string>
-    <string name="manual_tile">Open Quick Settings, tap Edit, and add Joyride Personal.</string>
+    <string name="app_name" translatable="false">Joyride Community</string>
+    <string name="controls_name">Joyride Community Controls</string>
+    <string name="widget_name">Start Joyride Community</string>
+    <string name="widget_description">Start a Joyride Community call with your saved session length.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Joyride Community → Start Joyride Community.</string>
+    <string name="tile_already_added">Joyride Community is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add Joyride Community.</string>
+    <string name="home_credit">Community edition · Based on <a href="https://github.com/fundotinc/joyride">Joyride</a>\nNot affiliated with OpenAI</string>
+    <string name="retry_help">Tap <b>Joyride Community Controls</b>, then turn on\n<b>Use Joyride Community Controls</b>.</string>
+    <string name="controls_wait">Connecting to Joyride Community Controls…</string>
+    <string name="controls_timeout">Check Joyride Community Controls in Accessibility, then tap Start.</string>
+    <string name="sharing_notice">During a call, Joyride shares your screen and microphone with OpenAI. Calls use your account’s credits.</string>
 </resources>

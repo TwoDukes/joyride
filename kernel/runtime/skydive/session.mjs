@@ -37,10 +37,13 @@ function serviceError(event, beforeCreation) {
   const known = ['history', 'state snapshot', 'state revision', 'retention days', 'remaining items',
     'resume','next task id','deferred tasks','deferred files','visible count','submission ids',
     'wire bytes','last update id','ids','tasks','files','items',
+    'id','kind','created','expires at','task ids','attachments','ciphertext','text','sequence',
+    'item sequence','last item sequence','payload','bytes','size','length','page index','origin revision',
     'checkpoint','version','memory','snapshot','revision','model','platform','input','audio','video','transport'];
   const kinds = ['unsupported','unknown','unexpected','invalid','missing','required','forbidden',
     'unrecognized','not allowed','not enabled','unavailable','quota','rate limit','server error',
-    'empty','expected','positive','minimum','not permitted','extra'];
+    'empty','expected','positive','minimum','not permitted','extra','maximum','too long',
+    'too large','exceeds','exceeded','limit','integer','array','string','object','format','duplicate','order'];
   // Match phrases within one value only. Consume a matched compound before
   // checking individual words, so deferred_tasks does not also report tasks.
   function reportTerms(words, prefix, limit) {
@@ -79,15 +82,108 @@ function serviceError(event, beforeCreation) {
   return error;
 }
 
-export function typedSession({instruction, voice = false, send, ready, close, commands, redirect, linkChanged, onStage, onLabel, memory, probe = false}) {
+export function typedSession({instruction, newCallNote, voice = false, send, ready, close, commands, redirect, linkChanged, onStage, onLabel, saveMemory, pageCount = 0, trialChunks, memory, probe = false}) {
   if (!voice) validate(instruction);
   else if (instruction !== undefined) throw Error('Voice requires an empty initial instruction');
+  if (newCallNote !== undefined) {
+    if (!voice || !memory || probe || memory.resume !== false) throw Error('Invalid new call mode');
+    validate(newCallNote);
+  }
+  let waitingModel;
   let id, receipt, active = false, ended = false, disconnected = false;
   // Each result has its own client event ID. Its acknowledgement
   // must never satisfy a text submission, even while steering.
   const results = new Set();
   let partial = false, sawTelemetry = false, sawTotals = false;
   let lastWindow, lastRevision;
+  let waitingForPage = false, trialTimer, pageRequests = 0;
+  // Only Android can bind a frozen archive. Requests can select a page
+  // of that archive, never another session, path, key or revision.
+  const paged = Number.isSafeInteger(pageCount) && pageCount > 0 && pageCount <= 65536 &&
+    memory?.resume === false && Number.isSafeInteger(memory.remaining_items) &&
+    memory.remaining_items >= pageCount;
+  let nextPage = 0, binaryStarted = false, drained = false;
+  const repeats = new Map();
+  function requestSavedPage(event) {
+    const index = event.page_index;
+    const binary = event.stream === 'gzip-binary-v1';
+    let why;
+    if (event.origin_revision !== memory.revision) why = 'PAGE_ORIGIN';
+    else if (binaryStarted || !Number.isSafeInteger(index) || index < 0 || index >= pageCount ||
+        index > nextPage || (repeats.get(index) ?? 0) >= 3 ||
+        (binary && (index !== 0 || pageRequests !== 0))) why = 'PAGE_INDEX';
+    else if (event.stream != null && !binary) {
+      const value = event.stream;
+      // Do not log any server-supplied stream strings or object content.
+      noteContext('STREAM_OTHER',typeof value === 'string' ? 0 :
+        Array.isArray(value) ? 2 : typeof value === 'object' ? 1 : 3);
+      why = 'PAGE_STREAM';
+    }
+    if (why) { noteContext(why); throw Error('Memory archive'); }
+    if (!pageRequests) noteContext(binary ? 'STREAM_GZIP' : 'STREAM_TEXT');
+    if (sendHistoryPage(index,binary) !== true) {
+      noteContext('PAGE_BUSY');
+      throw Error('Memory archive');
+    }
+    pageRequests++;
+    if (binary) {
+      binaryStarted = true;
+      noteContext('BINARY_START');
+      if (waitingForPage) {
+        clearTimeout(trialTimer);
+        trialTimer = setTimeout(() => {
+          if (ended || drained) return;
+          noteContext('BINARY_TIMEOUT');
+          stop();
+          close(Error('History transfer timeout'));
+        },26000);
+      }
+      return;
+    }
+    repeats.set(index,(repeats.get(index) ?? 0) + 1);
+    nextPage = Math.max(nextPage,index+1);
+    noteContext('PAGE_QUEUED',index);
+    if (waitingForPage) {
+      clearTimeout(trialTimer);
+      trialTimer = setTimeout(finishProbe,3000);
+    }
+  }
+  function historyDrained() {
+    if (ended || !binaryStarted || drained) return;
+    drained = true;
+    noteContext('BINARY_DRAIN');
+    if (!waitingForPage) return;
+    clearTimeout(trialTimer);
+    // Allow time for service validation errors after the local queue drains.
+    trialTimer = setTimeout(finishProbe,2500);
+  }
+  function finishProbe() {
+    if (ended) return;
+    if (waitingForPage) noteContext(pageRequests ? 'PAGE_DONE' : 'PAGE_NONE');
+    stop();
+    try { send({type:'session.close',event_id:randomUUID()}); } catch {}
+    close(undefined, 'PROBE_CREATED');
+  }
+  function sampleRequest(event) {
+    // This mode is never active for a real session. No device or vault access.
+    if (event?.type === 'telemetry.frame') return;
+    if (binaryStarted && event?.type === 'memory.update') {
+      noteContext('BINARY_UPDATE');
+      return;
+    }
+    if (event?.type !== 'memory.history.request') return finishProbe();
+    if (paged) return requestSavedPage(event);
+    let why;
+    if (event.origin_revision !== memory.revision) why = 'PAGE_ORIGIN';
+    else if (event.page_index !== 0 || pageRequests >= 3) why = 'PAGE_INDEX';
+    else if (event.stream != null) why = 'PAGE_STREAM';
+    if (why) { noteContext(why); throw Error('Memory archive'); }
+    pageRequests++;
+    trialChunks.forEach((data,chunk_index) => send({type:'memory.history.page',
+      event_id:randomUUID(),origin_revision:memory.revision,page_index:0,
+      chunk_index,chunk_count:trialChunks.length,data}));
+    noteContext('PAGE_SENT',trialChunks.length);
+  }
   function observe(meta) {
     if (!meta) return;
     const w = meta.window_index, r = meta.state_revision;
@@ -100,17 +196,48 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       lastRevision = r;
     }
   }
-  function receiveUpdate(event) {
+  // Keep only a bounded FIFO of wire strings. Frame, safety and command
+  // events continue on the protocol thread while Android syncs the journal.
+  let tail = Promise.resolve(), depth = 0, queuedBytes = 0, peak = 0;
+  let chunkBarrier;
+  function receiveUpdate(event, data) {
     if (!memory) throw Error('Unsupported Skydive event');
-    let result;
-    try { result = JSON.parse(commitMemory(JSON.stringify(event))); }
-    catch { throw Error('Memory malformed'); }
-    if (result.partial === true) {
-      if (!partial) noteContext('CHUNK');
-      partial = true;
-      return;
+    const bytes = Buffer.byteLength(data);
+    if (depth >= 160 || queuedBytes + bytes > 2 * 1024 * 1024) throw Error('Memory backlog');
+    queuedBytes += bytes;
+    depth++;
+    if (depth > peak) {
+      peak = depth;
+      noteContext('SAVE_DEPTH',peak);
     }
-    partial = false;
+    const next = tail.then(async () => {
+      try {
+        if (ended) return;
+        const raw = await saveMemory(data);
+        if (ended) return;
+        let result;
+        try { result = JSON.parse(raw); } catch { throw Error('Memory malformed'); }
+        if (!result || typeof result !== 'object') throw Error('Memory malformed');
+        if (result.partial === true) {
+          if (!partial) noteContext('CHUNK');
+          partial = true;
+          return;
+        }
+        partial = false;
+        acknowledge(result);
+      } catch (e) {
+        if (!ended) { stop(); throw e; }
+      } finally {
+        depth--;
+        queuedBytes -= bytes;
+      }
+    });
+    // After a rejection stop() has invalidated the rest of the queue.
+    tail = next.catch(() => {});
+    if (event.chunk !== undefined) chunkBarrier = tail;
+    return next;
+  }
+  function acknowledge(result) {
     if (!Number.isSafeInteger(result.revision) || result.revision < 0 ||
         typeof result.update_id !== 'string' || !['committed','rejected'].includes(result.outcome))
       throw Error('Memory malformed');
@@ -196,6 +323,7 @@ export function typedSession({instruction, voice = false, send, ready, close, co
   function stop() {
     clearTimeout(timeout);
     ended = true;
+    clearTimeout(trialTimer);
     reconnect?.resolve();
     results.clear();
     receipt?.completion?.reject(Error('Skydive ended before input receipt'));
@@ -217,9 +345,13 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       try { event = JSON.parse(data); } catch { throw Error('Invalid Skydive JSON'); }
       const kind = ['session.created','input.accepted','telemetry.frame','computer.commands',
         'computer.label.updated','computer.safety.started','computer.safety.finished','memory.update',
-        'tool.call','error','closed'].indexOf(event?.type);
+        'tool.call','error','closed','memory.history.request'].indexOf(event?.type);
       noteContext('RX',kind + 1);
       if (event?.type === 'error') throw serviceError(event, !active && !receipt);
+      if (waitingForPage) {
+        if (event?.type === 'session.created') throw Error('Skydive session mismatch');
+        return sampleRequest(event);
+      }
       if (event?.type === 'closed') {
         if (!active || event.reason !== 'server_closed') throw Error('Unexpected Skydive closure');
         stop();
@@ -242,31 +374,47 @@ export function typedSession({instruction, voice = false, send, ready, close, co
           // fields, including presence or absence of the optional sequence.
           const resume = memory.resume === true;
           const fields = ['resume','retention_days','remaining_items','last_item_sequence'];
-          const mismatch = identity && resume ? fields.findIndex(k => history[k] !== memory[k]) : -1;
+          const mismatch = identity && (resume || paged || (probe && trialChunks)) ? fields.findIndex(k => history[k] !== memory[k]) : -1;
           const sameHistory = identity && mismatch === -1;
           if (mismatch !== -1) noteContext('DESCRIPTOR_MISMATCH',mismatch);
           const sameRevision = event.session.state_revision === memory.revision;
           if (!sameHistory) noteContext(history == null ? 'NO_HISTORY' : 'WRONG_HISTORY');
           if (!sameRevision) noteContext(event.session.state_revision == null ? 'NO_REVISION' : 'WRONG_REVISION');
           const matched = voice && sameHistory && sameRevision;
-          if (probe) noteContext(matched ? 'TEST_MATCH' : 'TEST_UNCONFIRMED',memory.revision);
+          if (probe) {
+            noteContext(matched ? 'TEST_MATCH' : 'TEST_UNCONFIRMED',memory.revision);
+            if (matched && (paged || (Array.isArray(trialChunks) && trialChunks.length === 1 &&
+                typeof trialChunks[0] === 'string' && trialChunks[0].length <= 44000 &&
+                memory.remaining_items === 2 && !resume))) {
+              clearTimeout(timeout);
+              waitingForPage = true;
+              noteContext('PAGE_WAIT');
+              trialTimer = setTimeout(finishProbe, paged ? 7500 : 3000);
+              return;
+            }
+          }
           else {
             if (!matched) throw Error('Memory unconfirmed');
             noteContext(resume ? 'CHECKPOINT_MATCH' : memory.revision === 0 ? 'ACCEPTED' : 'RESTORED',memory.revision);
           }
         }
-        if (probe) {
-          stop();
-          try { send({type:'session.close',event_id:randomUUID()}); } catch {}
-          close(undefined, 'PROBE_CREATED');
-          return;
-        }
+        if (probe) return finishProbe();
         if (voice) {
           clearTimeout(timeout);
           active = true;
           // Only forward a fixed category from a matching created event.
           const model = event.session.model;
-          ready(model == null ? '' : model === 'sd-ultrafast' || model === 'sd-fast' ? model : 'other');
+          const label = model == null ? '' : model === 'sd-ultrafast' || model === 'sd-fast' ? model : 'other';
+          if (newCallNote !== undefined) {
+            // This is a single user-approved follow-up after identity and revision match.
+            // Continue serving history and terminal commands, but wait for the matching
+            // text receipt before enabling capture, microphone or ordinary commands.
+            waitingModel = label;
+            timeout = deadline();
+            submit(newCallNote);
+            newCallNote = undefined;
+            noteContext('NOTE_SENT');
+          } else ready(label);
           return;
         }
         submit(instruction);
@@ -291,7 +439,12 @@ export function typedSession({instruction, voice = false, send, ready, close, co
         receipt.completion?.resolve();
         receipt = undefined;
         clearTimeout(timeout);
-        if (!active) {
+        if (waitingModel !== undefined) {
+          const label = waitingModel;
+          waitingModel = undefined;
+          noteContext('NOTE_ACCEPTED');
+          ready(label);
+        } else if (!active) {
           active = true;
           ready();
         }
@@ -309,13 +462,27 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       }
       if (event?.type === 'memory.update') {
         if (!memory) noteContext('UNREQUESTED');
-        return receiveUpdate(event);
+        return await receiveUpdate(event, data);
+      }
+      if (paged && event?.type === 'memory.history.request') {
+        if (disconnected) throw Error('Memory archive');
+        return requestSavedPage(event);
       }
       if (event?.type === 'memory.history.request' || event?.type?.startsWith?.('memory.attachment.')) {
         noteContext('ARCHIVE');
         throw Error(memory ? 'Memory archive' : 'Unsupported Skydive event');
       }
-      if (partial && event?.type === 'computer.commands') throw Error('Memory incomplete');
+      if (event?.type === 'computer.commands') {
+        // Never run a command across an unfinished chunk transfer.
+        if (chunkBarrier) {
+          const barrier = chunkBarrier;
+          await barrier;
+          if (ended) return;
+          if (chunkBarrier && chunkBarrier !== barrier) throw Error('Memory incomplete');
+          chunkBarrier = undefined;
+        }
+        if (partial) throw Error('Memory incomplete');
+      }
       if (event?.type === 'computer.label.updated') {
         const label = event.label?.text ?? event.label ?? event.text;
         if (!receipt && !disconnected && typeof label === 'string' && label.trim() && label.length <= 8192)
@@ -350,5 +517,5 @@ export function typedSession({instruction, voice = false, send, ready, close, co
       throw error;
     }
   }
-  return {answer, receive, stop, disconnect, append, connection};
+  return {answer, receive, stop, disconnect, append, connection, historyDrained};
 }

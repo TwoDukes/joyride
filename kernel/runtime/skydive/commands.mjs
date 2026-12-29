@@ -200,9 +200,33 @@ export function desktopCommand(command, cursor, frame) {
   throw new InvalidCommand('Unsupported or invalid desktop command');
 }
 
-export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding) {
+export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding, splitLimit = 0, rapid = false) {
   let lastBatch, serial = 0, busy = false, check, revision = 0;
-  let tail, waiting = 0;
+  let tail, waiting = 0, burst;
+  // Local, one-call opt-in. Only ready pointer commands on ONE capture may
+  // reuse the original picture. Every action still needs a receipt. No previews, remote flags or synthetic retries.
+  function rapidBatch(ready, started) {
+    if (!rapid || !ready.length || started !== revision || holding() ||
+        (busy && !tail) || (tail && !['rapid','aim'].includes(tail.kind))) return;
+    const stamp = ready[0].stamp;
+    if (!Number.isSafeInteger(stamp) || !ready.every(({command:c, stamp:s}) =>
+        c && s === stamp && (c.type === 'computer.move' ||
+        (c.type === 'computer.click' && ['left','right'].includes(c.button) &&
+          c.x === undefined && c.y === undefined) ||
+        (c.type === 'computer.sleep' && Number.isSafeInteger(c.ms) && c.ms >= 0 && c.ms <= 180)))) return;
+    if (burst?.stamp === stamp) return burst;
+    // Leave a standalone aim on the normal path so pointer drags still work.
+    if (tail?.kind === 'rapid' || !ready.some(e => e.command.type === 'computer.click') ||
+        ready[0].command.type === 'computer.sleep') return;
+    return {stamp, revision, start:Date.now(), steps:0, clicks:0};
+  }
+  // One slot exists only while the final left click of a batch is in flight.
+  // It cannot authorize a later retry after Android has replied.
+  let inFlightTap;
+  function plainLeft(command) {
+    return command?.type === 'computer.click' && command.button === 'left' &&
+      command.x === undefined && command.y === undefined;
+  }
   const deferredReports = [];
   const pending = new Map(), completed = new Set();
   // A sleep can own the queue while a ready modifier is waiting to run.
@@ -216,6 +240,8 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
   // Finish that one dispatch, but never run the remainder of the old batch.
   function interrupt({voiceStop = false} = {}) {
     revision++;
+    burst = undefined;
+    inFlightTap = undefined;
     queuedHolds.clear();
     resetCursor(voiceStop && pending.size === 0);
     // Keep only IDs. Late deltas and final updates can still arrive after
@@ -358,7 +384,36 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
     lastBatch = batch;
     const started = skip ? -1 : revision;
     const ready = collect(updates, skip);
-    const kind = continuation(ready);
+    if (inFlightTap && ready.length) {
+      const slot = inFlightTap;
+      inFlightTap = undefined; // Only the very next ready command can match.
+      const next = ready[0];
+      const age = Date.now() - slot.at;
+      if (ready.length === 1 && started === slot.revision && plainLeft(next.command) &&
+          next.stamp === slot.stamp && age >= 0 && age <= splitLimit) {
+        traceGesture('split tap: queued +' + age + 'ms');
+        const done = Promise.withResolvers();
+        slot.second = {next, report, done};
+        return done.promise;
+      }
+      if (plainLeft(next.command)) traceGesture(ready.length !== 1 ? 'split tap: multiple commands'
+        : next.stamp !== slot.stamp ? 'split tap: different frame' : 'split tap: stale');
+    }
+    const run = rapidBatch(ready, started);
+    if (rapid && ready.length) {
+      if (run) {
+        run.steps += ready.length;
+        run.clicks += ready.filter(e => e.command.type === 'computer.click').length;
+      }
+      if ((tail?.kind === 'rapid' && !run) || (run && (run.steps > 24 || run.clicks > 8))) {
+        traceGesture(run ? 'rapid: burst limit' : 'rapid: input changed');
+        interrupt();
+        return deliver(ready, report, -1);
+      }
+      burst = run;
+      if (run && tail) traceGesture('rapid: queued');
+    }
+    const kind = run ? 'rapid' : continuation(ready);
     if (!kind) return deliver(ready, report, started);
     if (waiting + ready.length > 128) throw Error('Too many pending command updates');
     waiting += ready.length;
@@ -369,7 +424,7 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
       if (prior) await prior.promise;
       // deliver checks the original revision and the adapter revalidates
       // the picture before sending anything to Home.
-      return await deliver(ready, report, started);
+      return await deliver(ready, report, started, run);
     } catch (error) {
       interrupt();
       throw error;
@@ -379,12 +434,12 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
       current.resolve();
     }
   }
-  async function deliver(ready, report, started) {
+  async function deliver(ready, report, started, run) {
     const occupied = busy;
     busy = true;
     const results = [];
     const wheel = new Set();
-    // Only consecutive ready commands in this delivery can form a double tap.
+    // Cross-batch pairs never export this token to another delivery.
     let tap;
     function acknowledge(command_id, status, terminal = false) {
       const result = {command_id, status};
@@ -409,7 +464,8 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
     try {
       for (const {id, command, stamp, terminal} of ready) {
         if (command?.type === 'computer.hold') queuedHolds.delete(id);
-        const previousTap = tap;
+        const previousTap = run ? run.tap : tap;
+        if (run) run.tap = undefined;
         tap = undefined;
         if (!command || (started !== revision && !terminal)) {
           traceGesture(!command ? 'skip: interrupted' : 'skip: revision changed');
@@ -431,7 +487,9 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
         // A burst of wheel deltas can refer to the same picture. Never
         // act twice on a spent observation.
         if (occupied || (command.type === 'computer.scroll' && wheel.has(stamp))) {
-          traceGesture(occupied ? 'skip: busy' : 'skip: repeated scroll');
+          const busyType = ['computer.click','computer.move','computer.sleep','computer.ink',
+            'computer.scroll','computer.drag'].includes(command.type) ? command.type.slice(9) : 'other';
+          traceGesture(occupied ? 'skip: busy ' + busyType : 'skip: repeated scroll');
           if (breaksSequence(command.type)) interrupt();
           acknowledge(id, 'skipped');
           continue;
@@ -442,16 +500,55 @@ export function commandEvents(execute, stop, resetCursor, endVoiceTurn, holding)
           const age = Date.now() + 2208988800000 - stamp;
           traceGesture(command.type.slice(9) + ' / frame ' + age + 'ms');
         }
-        const result = await execute(command, ++serial, stamp, previousTap);
-        if (result.invalid) traceGesture('invalid_command');
-        else if (result.interrupted) traceGesture('stale_context');
-        else if (result.noop) traceGesture('no motion');
-        tap = result.tap;
-        if (result.yielded) { await finish(id); break; }
-        if (command.type === 'computer.scroll' && !result.noop) wheel.add(stamp);
-        // Commit a result before attempting the next update. A later
-        // unsupported command must not erase an already executed action.
-        acknowledge(id, result.invalid ? 'failed' : result.interrupted ? 'skipped' : 'succeeded');
+        const slot = splitLimit && !previousTap && ready[ready.length - 1].id === id && plainLeft(command)
+          ? {at:Date.now(), revision, stamp} : undefined;
+        if (slot) inFlightTap = slot;
+        try {
+          const age = run ? Date.now() - run.start : 0;
+          if (run && (age < 0 || age > 1200 || run !== burst || run.revision !== revision)) {
+            traceGesture('rapid: expired');
+            interrupt();
+            acknowledge(id, 'skipped');
+            continue;
+          }
+          const result = await execute(command, ++serial, stamp, previousTap, run?.start);
+          if (run && started === revision) {
+            if (result.interrupted || result.invalid) interrupt();
+            else run.tap = result.tap;
+          }
+          if (slot) inFlightTap = undefined;
+          if (result.invalid) traceGesture('invalid_command');
+          else if (result.interrupted) traceGesture('stale_context');
+          else if (result.noop) traceGesture('no motion');
+          tap = result.tap;
+          if (result.yielded) { await finish(id); break; }
+          if (command.type === 'computer.scroll' && !result.noop) wheel.add(stamp);
+          acknowledge(id, result.invalid ? 'failed' : result.interrupted ? 'skipped' : 'succeeded');
+          if (slot?.second) {
+            const second = slot.second;
+            const {next} = second;
+            const age = Date.now() - slot.at;
+            // Do not reinsert a spent frame. Reuse the existing pair validator only
+            // after the first receipt, and stay busy through the second receipt.
+            let outcome = {interrupted:true};
+            if (tap && !result.invalid && !result.interrupted && revision === started &&
+                !check && age >= 0 && age <= splitLimit) {
+              outcome = await execute(next.command, ++serial, stamp, {...tap, splitStart:slot.at});
+            }
+            const reply = {command_id:next.id, status:'succeeded'};
+            if (outcome.invalid) Object.assign(reply, {status:'failed',code:'invalid_command'});
+            else if (outcome.interrupted) Object.assign(reply, {status:'skipped',code:'stale_context'});
+            traceGesture('split tap: ' + reply.status);
+            if (second.report) second.report(reply, false);
+            second.done.resolve(second.report ? undefined :
+              {type:'computer.command.results', results:[reply], held_modifiers:[]});
+          }
+        } catch (error) {
+          slot?.second?.done.reject(error);
+          throw error;
+        } finally {
+          if (slot) inFlightTap = undefined;
+        }
       }
       // Only the line-based local viewer needs a batch return value.
       if (!report) return {type:'computer.command.results', results, held_modifiers:[]};

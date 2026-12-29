@@ -5,7 +5,6 @@ import android.animation.ValueAnimator
 import android.app.AlertDialog
 import android.app.StatusBarManager
 import android.content.*
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.Icon
@@ -29,10 +28,13 @@ import androidx.browser.auth.AuthTabIntent
 import androidx.browser.customtabs.CustomTabsClient
 import inc.`fun`.joyride.art.*
 import inc.`fun`.joyride.skydive.AnnotationToolbar
+import inc.`fun`.joyride.skydive.DrawingLimit
 import inc.`fun`.joyride.skydive.SessionHistory
+import inc.`fun`.joyride.skydive.SessionNote
 import inc.`fun`.joyride.skydive.SessionLimit
-import inc.`fun`.joyride.skydive.ModelSpeed
 import inc.`fun`.joyride.skydive.MemoryVault
+import inc.`fun`.joyride.skydive.StorageBudget
+import inc.`fun`.joyride.skydive.MemoryUsage
 import inc.`fun`.joyride.skydive.SkydiveForeground
 import inc.`fun`.joyride.skydive.SkydiveWindows
 import kotlinx.coroutines.*
@@ -69,9 +71,8 @@ class MainActivity : ComponentActivity() {
     private var offerWidget = false
     private var pendingStart = false
     private var pendingMinutes = 0
-    private var pendingFastest = 0
-    private var pendingProbe = 0
-    private var pendingHistory = false
+    private var pendingFresh = false
+    private var pendingNote = false
     private val sessions by lazy { SessionHistory(this) }
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
@@ -98,9 +99,8 @@ class MainActivity : ComponentActivity() {
         pendingStart = state?.getBoolean("pendingStart") == true
         if (pendingStart) {
             pendingMinutes = state?.getInt(SessionLimit.EXTRA) ?: 0
-            pendingFastest = state?.getInt(ModelSpeed.EXTRA) ?: 0
-            pendingHistory = state?.getBoolean("resume_history") == true
-            pendingProbe = state?.getInt("startup_test") ?: 0
+            pendingNote = state?.getBoolean(SessionNote.EXTRA) == true
+            pendingFresh = state?.getBoolean("fresh_once") == true
         }
         controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
         accessDenied = state?.getBoolean("accessDenied") == true
@@ -127,9 +127,8 @@ class MainActivity : ComponentActivity() {
         out.putBoolean("pendingStart", pendingStart)
         if (pendingStart) {
             out.putInt(SessionLimit.EXTRA, pendingMinutes)
-            out.putInt(ModelSpeed.EXTRA, pendingFastest)
-            out.putInt("startup_test",pendingProbe)
-            out.putBoolean("resume_history",pendingHistory)
+            out.putBoolean("fresh_once",pendingFresh)
+            out.putBoolean(SessionNote.EXTRA,pendingNote)
         }
         out.putLong("controlsDeadline", controlsWait.deadline)
     }
@@ -375,7 +374,7 @@ class MainActivity : ComponentActivity() {
         val resumeStart = pendingStart
         pendingStart = false
         show(Page.HOME)
-        if (resumeStart) startVoice(pendingMinutes, pendingFastest, pendingProbe, pendingHistory)
+        if (resumeStart) startVoice(pendingMinutes, pendingFresh, pendingNote)
     }
 
     private fun addWidget() {
@@ -409,248 +408,230 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun copyReport(text:String) {
-        val clip = ClipData.newPlainText("Joyride session",text)
-        clip.description.extras = android.os.PersistableBundle().apply {
-            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE,true)
-        }
-        getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(clip)
-    }
-
     private fun sessionHistory() {
         val items = sessions.read()
-        AlertDialog.Builder(this).setTitle("Session history · newest first")
-            .setMessage(items.joinToString("\n\n") { it.details() }.ifEmpty { "No sessions recorded yet" })
+        val format = java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT)
+        val text = items.joinToString("\n\n") { format.format(java.util.Date(it.startedAt)) + "\n" + it.summary }
+        AlertDialog.Builder(this).setTitle("Recent sessions")
+            .setMessage(text.ifEmpty { "Your last ten calls will appear here." })
             .setPositiveButton("Close", null)
             .apply {
-                if (items.isNotEmpty()) {
-                    setNeutralButton("Copy latest") { _, _ -> copyReport(items.first().details()) }
-                    setNegativeButton("Clear") { _, _ -> sessions.clear(); refresh() }
-                }
+                if (items.isNotEmpty()) setNeutralButton("Clear list") { _, _ -> sessions.clear(); refresh() }
             }.show()
-    }
-
-    private fun speedPicker() {
-        val choices = arrayOf("Default · saved session length") +
-            ModelSpeed.caps.map { "Fastest · " + ModelSpeed.capLabel(it) }
-        var seconds = 0
-        AlertDialog.Builder(this).setTitle("Model speed for one session")
-            .setSingleChoiceItems(choices, 0) { _, i -> seconds = ModelSpeed.caps.getOrNull(i-1) ?: 0 }
-            .setPositiveButton("Continue") { _, _ ->
-                if (seconds == 0) startVoice()
-                else AlertDialog.Builder(this).setTitle("Test Fastest on Pro 500?")
-                    .setMessage("Experimental · " + ModelSpeed.capLabel(seconds) +
-                        " including startup. Fastest can use 10× the credits of Default. Background listening counts.\n\n" +
-                        "Joyride will request sd-ultrafast and stop if the server does not report that model. " +
-                        "A model name cannot verify speed or billing. This choice is never saved.")
-                    .setPositiveButton("Start test") { _, _ -> startVoice(fastestSeconds = seconds) }
-                    .setNegativeButton("Cancel", null).show()
-            }
-            .setNegativeButton("Cancel", null).show()
-    }
-
-    private fun resumeHistoryOnce() {
-        if(live || pendingStart || signing || !MemoryVault.enabled(this)) return
-        val p=MemoryVault.prefs(this)
-        val dialog=AlertDialog.Builder(this).setTitle("Resume last history once")
-        if(!p.getBoolean("checkpoint",false)) {
-            dialog.setMessage("Use regular Start with Native memory on and wait for a new save on this build. Then stop and try here within eight hours.")
-                .setPositiveButton("OK",null).show()
-            return
-        }
-        dialog.setMessage("Start a Default voice call using the previous history ID and checkpoint at revision "+
-            p.getLong("revision",0)+"? Skydive may recall prior activity. The last save must be under eight hours old. "+
-            "A mismatch stops startup. Regular Start sends the saved snapshot under a new history ID.")
-            .setPositiveButton("Resume once") { _,_ -> startVoice(resumeHistory=true) }
-            .setNegativeButton("Cancel",null).show()
     }
 
     private fun memoryOptions() {
         if(live || pendingStart || signing) return
         val p=MemoryVault.prefs(this)
         val enabled=MemoryVault.enabled(this)
-        val revision=p.getLong("revision",0)
-        val saved="Revision $revision · ${p.getInt("tasks",0)} tasks · ${p.getInt("files",0)} files"
-        val usage=if(p.contains("bytes")) "\n"+p.getInt("items",0)+" history items · "+
-            ((p.getInt("bytes",0)+1023)/1024)+" of 8192 KiB" else ""
-        AlertDialog.Builder(this).setTitle("Native memory · experimental")
-            .setMessage("$saved$usage\n\nRegular voice sessions, including widget and tile starts, will send saved task state to Skydive. Fastest tests stay separate.\n\n" +
-                "Task requests, summaries, text history, actions, opaque history records and task files may contain private information. " +
-                "Stored encrypted on this device until you clear them or sign out. No photo or audio attachments.\n\n"+
-                "A rejected or unconfirmed request stops startup. Matching a revision cannot prove recall. Disable to use normal sessions without sending saved state.")
+        lateinit var memoryDialog: AlertDialog
+        val used = p.getInt("bytes",0)
+        val startup = p.getInt("startup_bytes",0)
+        val tasks = p.getInt("tasks",0)
+        val files = p.getInt("files",0)
+        val items = p.getInt("items",0)
+        val summary = if (used == 0) "No saved memory on this device" else
+            String.format(java.util.Locale.getDefault(),"%.1f MiB saved on this device",used.toDouble()/StorageBudget.MIB)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22),dp(10),dp(22),dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = "Remember earlier conversations on this device. With memory on, Skydive can request your saved history at the start of a call, including when you use the tile or widget.\n\n$summary"
+                textSize = 16f
+            })
+            val budget = MemoryVault.budget(this@MainActivity)
+            val meter = ProgressBar(this@MainActivity,null,android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                progress = (used*1000L/budget).toInt()
+            }
+            addView(meter,MATCH_PARENT,dp(14))
+            val options = StorageBudget.choices.filter { it*StorageBudget.MIB>=minOf(used,budget) }
+            val limitLabel = TextView(this@MainActivity).apply { setPadding(0,dp(8),0,0) }
+            fun showLimit(bytes:Int) {
+                meter.progress=(used*1000L/bytes).toInt()
+                val warning=MemoryUsage(used,items,bytes,StorageBudget.ROWS,tasks,files,startup).warning
+                limitLabel.text=if(warning==null) "Storage limit" else "$warning at least 90% full\nStorage limit"
+            }
+            showLimit(budget)
+            addView(limitLabel)
+            addView(Spinner(this@MainActivity).apply {
+                adapter = ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_item,options.map {
+                    "$it MiB" + if(it==StorageBudget.DEFAULT) " · default" else ""
+                }).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+                setSelection(options.indexOf(budget/StorageBudget.MIB))
+                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        if (!live && !pendingStart) {
+                            p.edit().putInt(StorageBudget.KEY,options[position]).apply()
+                            showLimit(StorageBudget.bytes(options[position]))
+                        }
+                    }
+                }
+            },MATCH_PARENT,dp(48))
+            if (enabled) addView(Button(this@MainActivity).apply {
+                text="Start fresh once"
+                setOnClickListener {
+                    memoryDialog.dismiss()
+                    AlertDialog.Builder(this@MainActivity).setTitle("Start without Joyride memory?")
+                        .setMessage("Skip reading and saving memory for one call. Your next regular start keeps the existing history.")
+                        .setPositiveButton("Start fresh") { _,_ -> startVoice(fresh=true) }
+                        .setNegativeButton("Cancel",null).show()
+                }
+            })
+            addView(TextView(this@MainActivity).apply {
+                textSize = 15f
+                text = "Memory can include private requests, actions and task files. It is encrypted on this device. Turning it off keeps saved data here. Erasing it or signing out deletes it.\n\nRestored calls ask Skydive to wait for your next instruction."
+            })
+        }
+        memoryDialog=AlertDialog.Builder(this).setTitle(if(enabled) "Memory · On" else "Memory · Off")
+            .setView(ScrollView(this).apply { addView(panel) })
             .setPositiveButton(if(enabled) "Disable" else "Enable") { _,_ ->
                 if(!live && !pendingStart) {
                     p.edit().putBoolean("enabled",!enabled).apply()
-                    Toast.makeText(this,if(enabled) "Memory off · state retained" else "Memory test enabled",Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this,if(enabled) "Memory off · state retained" else "Memory on",Toast.LENGTH_SHORT).show()
                 }
             }
             .setNeutralButton("Erase") { _,_ ->
-                AlertDialog.Builder(this).setMessage("Delete local task memory and disable it? This cannot be undone. Session diagnostics are separate.")
+                AlertDialog.Builder(this).setMessage("Delete local task memory and disable it? This cannot be undone. The recent sessions list is separate.")
                     .setPositiveButton("Erase") { _,_ ->
                         if(!live && !pendingStart) {
-                            val diagnostics=p.getBoolean("diagnostics",false)
-                            val marker=p.getBoolean("marker",false)
+                            val savedLimit=p.getInt(StorageBudget.KEY,StorageBudget.DEFAULT)
                             val cleared=runCatching { MemoryVault.erase(this) }.isSuccess
-                            p.edit().putBoolean("diagnostics",diagnostics).putBoolean("marker",marker).apply()
+                            p.edit().putInt(StorageBudget.KEY,savedLimit).apply()
                             Toast.makeText(this,if(cleared) "Task memory cleared" else "Could not clear memory",Toast.LENGTH_SHORT).show()
                         }
                     }.setNegativeButton("Cancel",null).show()
             }.setNegativeButton("Close",null).show()
     }
 
-    private fun testStartup() {
-        val choices = arrayOf("Baseline", "History only", "Empty snapshot only", "History + empty snapshot")
-        val tests=sessions.read().filter { it.limit.startsWith("Startup test ·") }.take(4)
-        AlertDialog.Builder(this).setTitle("Test startup once")
-            .apply {
-                if(tests.isNotEmpty()) setNeutralButton("Copy last ${tests.size}") { _,_ ->
-                    copyReport(tests.joinToString("\n\n") { it.details() })
-                }
-            }
-            .setItems(choices) { _, i ->
-                AlertDialog.Builder(this).setTitle(choices[i])
-                    .setMessage("Makes one Default connection and stops at the creation reply or an error. Android still asks for sharing permission. This test never starts screen or microphone capture or sends saved tasks. It may use credits. See Session history for the result.")
-                    .setPositiveButton("Run once") { _, _ -> startVoice(probe=i+1) }
-                    .setNegativeButton("Cancel",null).show()
-            }.setNegativeButton("Cancel",null).show()
-    }
-
-    private fun contextOptions() {
-        val p=MemoryVault.prefs(this)
-        val initial=when {
-            !p.getBoolean("diagnostics",false) -> 0
-            p.getBoolean("marker",false) -> 2
-            else -> 1
+    private fun drawingOptions(settings: SharedPreferences, current: Int) {
+        val labels = DrawingLimit.choices.map {
+            java.text.NumberFormat.getIntegerInstance().format(it) + " strokes" +
+                if (it == DrawingLimit.DEFAULT) " · default" else ""
         }
-        var selected=initial
-        AlertDialog.Builder(this).setTitle("Context diagnostics")
-            .setSingleChoiceItems(arrayOf("Off","Log only","Log + Lost context button"),initial) { _,i -> selected=i }
-            .setPositiveButton("Save") { _,_ ->
-                p.edit().putBoolean("diagnostics",selected!=0).putBoolean("marker",selected==2).apply()
-                if(selected==2 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),725)
-            }.setNeutralButton("About") { _,_ ->
-                AlertDialog.Builder(this).setMessage("Records connection, frame and check timing, message types, error categories, command batches, stop commands and available window and revision numbers. No screenshots or message text. See Session history → Copy latest.\n\nTo mark a lapse, use Lost context in the expanded notification. Tapping the notification body stops the call.")
-                    .setPositiveButton("Back") { _,_ -> contextOptions() }.show()
-            }.setNegativeButton("Cancel",null).show()
+        val picker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, labels).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            setSelection(DrawingLimit.choices.indexOf(current))
+            minimumHeight = dp(48)
+        }
+        val keep = CheckBox(this).apply {
+            text = "Keep existing strokes when full"
+            isChecked = settings.getBoolean(DrawingLimit.KEEP, DrawingLimit.PROTECT)
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(picker, MATCH_PARENT, dp(52))
+            addView(keep)
+            addView(TextView(this@MainActivity).apply {
+                text = "When full, erase a stroke to make room. Uncheck to replace the oldest stroke automatically. " +
+                    "Captions have a separate limit. Changes apply next session."
+            })
+        }
+        AlertDialog.Builder(this).setTitle("Drawing limit")
+            .setView(ScrollView(this).apply { addView(panel) })
+            .setPositiveButton("Save") { _, _ ->
+                settings.edit().putInt(DrawingLimit.KEY, DrawingLimit.choices[picker.selectedItemPosition])
+                    .putBoolean(DrawingLimit.KEEP, keep.isChecked).apply()
+            }.setNegativeButton("Cancel", null).show()
     }
 
     private fun options(anchor: View) {
         if (live || pendingStart || signing || popup != null) return
         val options = PopupMenu(this, anchor, Gravity.END, 0, R.style.InstantPopupMenu)
-        options.menu.add("Session history").setOnMenuItemClickListener { sessionHistory(); true }
+        options.menu.add(0,0,15,"Recent sessions").setOnMenuItemClickListener { sessionHistory(); true }
         val memoryLabel = if(MemoryVault.enabled(this)) "On" else "Off"
-        val prefs = MemoryVault.prefs(this)
-        val diagLabel = if(!prefs.getBoolean("diagnostics",false)) "Off"
-            else if(prefs.getBoolean("marker",false)) "Log + button" else "Log only"
-        options.menu.add("Native memory · $memoryLabel").setOnMenuItemClickListener { memoryOptions(); true }
-        if (MemoryVault.enabled(this)) options.menu.add("Resume last history once")
-            .setOnMenuItemClickListener { resumeHistoryOnce(); true }
-        options.menu.add("Context diagnostics · $diagLabel").setOnMenuItemClickListener { contextOptions(); true }
-        options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
+        options.menu.add(0,0,1,"Memory · $memoryLabel").setOnMenuItemClickListener { memoryOptions(); true }
+        val controls=options.menu.addSubMenu(0,0,10,"Controls & drawing")
+        val setupMenu=options.menu.addSubMenu(0,0,30,"Setup & account")
+        setupMenu.add(R.string.add_widget).setOnMenuItemClickListener {
             addWidget()
             true
         }
-        options.menu.add(R.string.add_tile).setOnMenuItemClickListener {
+        setupMenu.add(R.string.add_tile).setOnMenuItemClickListener {
             addTile()
             true
         }
-        if (packageName == "inc.fun.joyride.diagpersonal" || applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
-            val trace = getSharedPreferences("gesture_diag", MODE_PRIVATE)
-            options.menu.add("Test startup once").setOnMenuItemClickListener { testStartup(); true }
-            options.menu.add("Model speed · Start once").setOnMenuItemClickListener { speedPicker(); true }
-            val saved = defaultMinutes
-            options.menu.add("Session length · " + SessionLimit.label(saved)).setOnMenuItemClickListener {
-                val choices = SessionLimit.options.map {
-                    if (it == SessionLimit.INFINITE) "Infinite · no local timer" else SessionLimit.label(it)
-                }
-                var selected = saved
-                AlertDialog.Builder(this).setTitle("Session length · screen off or lock always stops sharing")
-                    .setSingleChoiceItems(choices.toTypedArray(), SessionLimit.options.indexOf(saved)) { _, index ->
-                        selected = SessionLimit.options[index]
-                    }
-                    .setPositiveButton("Save as default") { _, _ ->
-                        trace.edit().putInt(SessionLimit.DEFAULT_KEY, selected).apply()
-                        Toast.makeText(this, "Default saved · " + SessionLimit.label(selected), Toast.LENGTH_SHORT).show()
-                    }
-                    .setNeutralButton("Start once") { _, _ -> startVoice(selected) }
-                    .setNegativeButton("Cancel", null).show()
-                true
+        val settings = getSharedPreferences("controls", MODE_PRIVATE)
+        val saved = defaultMinutes
+        options.menu.add(0,0,5,"Session length · " + SessionLimit.label(saved)).setOnMenuItemClickListener {
+            val choices = SessionLimit.options.map {
+                if (it == SessionLimit.INFINITE) "Until screen off or lock" else SessionLimit.label(it)
             }
-            fun duration(name: String, key: String, fallback: Int) {
-                val times = intArrayOf(3, 5, 10, 20, 0)
-                val labels = arrayOf("3 seconds", "5 seconds", "10 seconds", "20 seconds", "Manual only")
-                val i = times.indexOf(trace.getInt(key, fallback)).let { if (it < 0) times.indexOf(fallback) else it }
-                options.menu.add("$name · " + labels[i]).setOnMenuItemClickListener {
-                    AlertDialog.Builder(this).setTitle("Clear " + name.lowercase() + " after")
-                        .setSingleChoiceItems(labels, i) { dialog, index ->
-                            trace.edit().putInt(key, times[index]).apply()
-                            dialog.dismiss()
-                        }.show()
-                    true
+            var selected = saved
+            AlertDialog.Builder(this).setTitle("Session length · screen off or lock ends sharing")
+                .setSingleChoiceItems(choices.toTypedArray(), SessionLimit.options.indexOf(saved)) { _, index ->
+                    selected = SessionLimit.options[index]
                 }
-            }
-            duration("Text captions", "caption_seconds", 5)
-            duration("Drawings", "stroke_seconds", 0)
-            val toolbar = trace.getBoolean(AnnotationToolbar.KEY, AnnotationToolbar.DEFAULT)
-            options.menu.add(if (toolbar) "Hide Edit/Clear toolbar" else "Show Edit/Clear toolbar")
-                .setOnMenuItemClickListener {
-                    trace.edit().putBoolean(AnnotationToolbar.KEY, !toolbar).apply()
-                    true
+                .setPositiveButton("Save as default") { _, _ ->
+                    settings.edit().putInt(SessionLimit.DEFAULT_KEY, selected).apply()
+                    Toast.makeText(this, "Default saved · " + SessionLimit.label(selected), Toast.LENGTH_SHORT).show()
                 }
-            options.menu.add("Experiments").setOnMenuItemClickListener {
-                val labels = arrayOf("Shorter swipes near edges", "Clear ink on scroll", "Partial stroke eraser")
-                val keys = arrayOf("inset_scroll", "clear_on_scroll", "partial_erase")
-                val values = BooleanArray(keys.size) { trace.getBoolean(keys[it], false) }
-                AlertDialog.Builder(this).setTitle("Experiments for next session")
-                    .setMultiChoiceItems(labels, values) { _, index, checked -> values[index] = checked }
-                    .setPositiveButton("Save") { _, _ ->
-                        val changes = trace.edit()
-                        keys.forEachIndexed { index, key -> changes.putBoolean(key, values[index]) }
-                        changes.apply()
-                    }.setNegativeButton("Cancel", null).show()
-                true
-            }
-            val enabled = trace.getBoolean("enabled", false)
-            options.menu.add(if (enabled) "Disable gesture diagnostics" else "Enable gesture diagnostics")
-                .setOnMenuItemClickListener {
-                    trace.edit().putBoolean("enabled", !enabled).apply()
-                    true
-                }
-            options.menu.add("Gesture history").setOnMenuItemClickListener {
-                val history = trace.getString("history", "").orEmpty()
-                val rows = history.lines().asReversed()
-                AlertDialog.Builder(this).setTitle("Gesture history · newest first")
-                    .setMessage(rows.joinToString("\n").ifBlank { "No events yet" })
-                    .setPositiveButton("Close", null)
-                    .apply {
-                        if (history.isNotBlank()) setNeutralButton("Copy all") { _, _ ->
-                            val clip = ClipData.newPlainText("Joyride gesture history",
-                                "Joyride Diagnostics · oldest first · session time in ms\n" + history)
-                            clip.description.extras = android.os.PersistableBundle().apply {
-                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                            }
-                            getSystemService(ClipboardManager::class.java)!!.setPrimaryClip(clip)
-                        }
-                    }
-                    .setNegativeButton("Clear") { _, _ -> trace.edit().remove("history").apply() }
-                    .show()
-                true
-            }
-            options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
-                unwrapped = false
-                show(Page.WELCOME)
+                .setNeutralButton("Start once") { _, _ -> startVoice(selected) }
+                .setNegativeButton("Cancel", null).show()
+            true
+        }
+        fun duration(name: String, key: String, fallback: Int) {
+            val times = intArrayOf(3, 5, 10, 20, 0)
+            val labels = arrayOf("3 seconds", "5 seconds", "10 seconds", "20 seconds", "Manual only")
+            val i = times.indexOf(settings.getInt(key, fallback)).let { if (it < 0) times.indexOf(fallback) else it }
+            controls.add("$name · " + labels[i]).setOnMenuItemClickListener {
+                AlertDialog.Builder(this).setTitle("Clear " + name.lowercase() + " after")
+                    .setSingleChoiceItems(labels, i) { dialog, index ->
+                        settings.edit().putInt(key, times[index]).apply()
+                        dialog.dismiss()
+                    }.show()
                 true
             }
         }
-        options.menu.add(R.string.sign_out).setOnMenuItemClickListener {
-            accessDenied = false
-            awaitingLogin = false
-            login.signOut()
-            sessions.clear()
-            setup.edit().remove("finished").apply()
-            message = ""
-            show(Page.SIGN_IN)
+        duration("Text captions", "caption_seconds", 5)
+        duration("Drawings", "stroke_seconds", 0)
+        val limit = DrawingLimit.normalize(settings.getInt(DrawingLimit.KEY, DrawingLimit.DEFAULT))
+        controls.add("Drawing limit · " + java.text.NumberFormat.getIntegerInstance().format(limit))
+            .setOnMenuItemClickListener {
+                drawingOptions(settings, limit)
+                true
+            }
+        val toolbar = settings.getBoolean(AnnotationToolbar.KEY, AnnotationToolbar.DEFAULT)
+        controls.add(if (toolbar) "Hide Edit/Clear toolbar" else "Show Edit/Clear toolbar")
+            .setOnMenuItemClickListener {
+                settings.edit().putBoolean(AnnotationToolbar.KEY, !toolbar).apply()
+                true
+            }
+        controls.add("Gesture options").setOnMenuItemClickListener {
+            val labels = arrayOf("Shorter swipes near edges", "Clear ink on scroll", "Partial stroke eraser",
+                "Allow double taps")
+            val keys = arrayOf("inset_scroll", "clear_on_scroll", "partial_erase", "pair_taps")
+            val values = BooleanArray(keys.size) { settings.getBoolean(keys[it], keys[it]=="pair_taps") }
+            AlertDialog.Builder(this).setTitle("Gesture options")
+                .setMultiChoiceItems(labels, values) { _, index, checked -> values[index] = checked }
+                .setPositiveButton("Save") { _, _ ->
+                    val changes = settings.edit()
+                    keys.forEachIndexed { index, key -> changes.putBoolean(key, values[index]) }
+                    changes.apply()
+                }.setNegativeButton("Cancel", null).show()
+            true
+        }
+        setupMenu.add(R.string.replay_setup).setOnMenuItemClickListener {
+            unwrapped = false
+            show(Page.WELCOME)
+            true
+        }
+        setupMenu.add(R.string.sign_out).setOnMenuItemClickListener {
+            AlertDialog.Builder(this).setTitle("Sign out?")
+                .setMessage("This also deletes saved memory and the recent sessions list on this device.")
+                .setPositiveButton("Sign out") { _, _ ->
+                    accessDenied = false
+                    awaitingLogin = false
+                    login.signOut()
+                    sessions.clear()
+                    setup.edit().remove("finished").apply()
+                    message = ""
+                    show(Page.SIGN_IN)
+                }.setNegativeButton("Cancel", null).show()
             true
         }
         options.setOnDismissListener { popup = null }
@@ -659,18 +640,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private val defaultMinutes: Int
-        get() = SessionLimit.savedMinutes(getSharedPreferences("gesture_diag", MODE_PRIVATE)
+        get() = SessionLimit.savedMinutes(getSharedPreferences("controls", MODE_PRIVATE)
             .getInt(SessionLimit.DEFAULT_KEY, SessionLimit.DEFAULT_MINUTES))
 
-    private fun startVoice(minutes: Int = defaultMinutes, fastestSeconds: Int = 0, probe:Int = 0, resumeHistory:Boolean = false) {
+    private fun startVoice(minutes: Int = defaultMinutes, fresh: Boolean = false, note: Boolean? = null) {
         if (page != Page.HOME || accessDenied || live || pendingStart) return
         offerWidget = false
         message = ""
         if (!login.signedIn) return show(Page.SIGN_IN)
+        val useMemory = MemoryVault.enabled(this) && !fresh
+        pendingNote = SessionNote.requested(useMemory, false, false, once=note)
         pendingMinutes = minutes
-        pendingFastest = fastestSeconds
-        pendingProbe = probe
-        pendingHistory = resumeHistory
+        pendingFresh = fresh
         pendingStart = true
         controlsWait.begin(SystemClock.uptimeMillis())
         refresh()
@@ -711,8 +692,8 @@ class MainActivity : ComponentActivity() {
             if (!connected) message = getString(R.string.controls_timeout)
             else startForegroundService(Intent(this, SkydiveForeground::class.java)
                 .putExtra("projection", data).putExtra("task", "").putExtra(SessionLimit.EXTRA, pendingMinutes)
-                .putExtra(ModelSpeed.EXTRA, pendingFastest).putExtra("startup_test", pendingProbe)
-                .putExtra("resume_history",pendingHistory))
+                .putExtra("fresh_once",pendingFresh)
+                .putExtra(SessionNote.EXTRA,pendingNote))
         }
         refresh()
     }

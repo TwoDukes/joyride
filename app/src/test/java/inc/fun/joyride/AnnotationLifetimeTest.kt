@@ -102,7 +102,53 @@ class AnnotationLifetimeTest {
         assertEquals("move miss",edit("move",10f,20f,10f,30f))
     }
 
+    @Test fun defaultProtectsDrawingsAndSeparatesCaptionOverflow() {
+        assertEquals(1024,s.maxStrokes)
+        repeat(1024) { assertEquals(InkAdd.ADDED,s.stroke(square,1f,"s$it",forever)) }
+        repeat(64) { s.caption(label,"c$it",forever) }
+        assertEquals(InkAdd.REPLACED,s.caption(label,"next",forever))
+        assertEquals("c1",s.marks.first { it.caption }.draw)
+        s.cycle()
+        val selected=s.selected.single()
+        assertEquals(InkAdd.FULL,s.stroke(square,1f,"extra",forever))
+        assertEquals(1088,s.marks.size)
+        assertEquals("s0",s.marks.first().draw)
+        assertEquals(selected,s.selected.single())
+        assertEquals(1,s.removeSelected())
+        assertEquals(InkAdd.ADDED,s.stroke(square,1f,"extra",forever))
+        assertEquals(1088,s.marks.size)
+    }
+
+    @Test fun allChoicesWorkAndReplacementOnlyEvictsOldestStroke() {
+        assertEquals(1024,DrawingLimit.normalize(-1))
+        assertEquals(1024,DrawingLimit.normalize(1000000))
+        assertEquals(4096,DrawingLimit.choices.max())
+        for (limit in DrawingLimit.choices) {
+            val ink=InkScene<String>(strokeLimit=limit,protect=false)
+            ink.caption(label,"c",forever)
+            repeat(limit) { ink.stroke(square,1f,"s$it",forever) }
+            assertEquals(limit+1,ink.marks.size)
+            assertEquals(InkAdd.REPLACED,ink.stroke(square,1f,"extra",forever))
+            assertEquals("c",ink.marks.first().draw)
+            assertEquals("s1",ink.marks[1].draw)
+            assertEquals("extra",ink.marks.last().draw)
+            assertEquals(limit+1,ink.marks.size)
+        }
+    }
+
+    @Test fun denseDrawingRefusesWithoutLosingOtherMarks() {
+        val line=FloatArray(8192) { it.toFloat() }
+        repeat(256) { assertEquals(InkAdd.ADDED,s.stroke(line,1f,"dense",100)) }
+        assertEquals(InkAdd.TOO_DENSE,s.stroke(square,1f,"extra",forever))
+        assertEquals(InkAdd.ADDED,s.caption(label,"c",forever))
+        assertEquals(257,s.marks.size)
+        s.expire(100)
+        assertEquals(InkAdd.ADDED,s.stroke(square,1f,"extra",forever))
+        assertEquals(2,s.marks.size)
+    }
+
     @Test fun retentionBoundAndLargeEditAreAtomic() {
+        val s=InkScene<String>(strokeLimit=64,protect=false)
         repeat(70) { s.stroke(FloatArray(2000){ it.toFloat()%20 },1f,"stroke",forever) }
         assertEquals(64,s.marks.size)
         assertEquals("path too complex",s.edit("erase",FloatArray(2000){it.toFloat()%20},2f,page))

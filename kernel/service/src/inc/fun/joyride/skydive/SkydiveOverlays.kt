@@ -33,7 +33,7 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
             .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) })
     }
     // Same non-touchable window as the existing pointer. No additional permissions.
-    private val history = ax.getSharedPreferences("gesture_diag", android.content.Context.MODE_PRIVATE)
+    private val history = ax.getSharedPreferences("controls", android.content.Context.MODE_PRIVATE)
     // Never make the full-screen drawing surface touchable. Only the small
     // control has its own touch region, and only while an annotation is present.
     private fun tool(label:String, action:()->Unit) = TextView(ax).apply {
@@ -48,7 +48,7 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         setOnClickListener { action() }
     }
     private val edit = tool("Edit") { ink.nextMark() }
-    private val clear = tool("× Clear") { clearAnnotations(); record("cleared by button") }
+    private val clear = tool("× Clear") { clearAnnotations() }
     private val next = tool("Next") { ink.nextMark() }
     private val remove = tool("Delete") { ink.deleteSelection() }.apply { setTextColor(0xffffa69f.toInt()) }
     private val done = tool("Done") { ink.doneEditing() }
@@ -105,7 +105,6 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
             wm.addView(clearButton, params)
         } catch (_: RuntimeException) {
             // A window can disappear during a fold. Keep the expiry timer active.
-            record("clear button unavailable")
         }
     }
     private fun clearAnnotations() {
@@ -148,7 +147,6 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
                 ink.nudge(px-previousX,py-previousY)
                 if (p.optString("phase") == "up") {
                     cancelInkDrag()
-                    record("ink drag completed")
                 }
             }
             else -> return false
@@ -158,59 +156,13 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         return true
     }
 
-    private val trace = if ((ax.packageName == "inc.fun.joyride.diagpersonal" ||
-        (ax.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) &&
-        history.getBoolean("enabled", false)) TextView(ax).apply {
-        typeface = Typeface.MONOSPACE
-        setTextColor(0xffadffda.toInt())
-        setBackgroundColor(0xdf101820.toInt())
-        textSize = 10f
-        setPadding(dp(6), dp(3), dp(6), dp(3))
-        maxLines = 5
-        layer.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(6), 0, dp(6), dp(64)) })
-    } else null
-    private val recent = ArrayDeque<String>()
-    private val started = android.os.SystemClock.elapsedRealtime()
-    private val save = Runnable {
-        val old = history.getString("history", "").orEmpty().lines().filter { it.isNotBlank() }
-        val rows = (old + pending).takeLast(120)
-        history.edit().putString("history", rows.joinToString("\n")).apply()
-        pending.clear()
-    }
-    private val pending = mutableListOf<String>()
-    fun record(line: String) {
-        val display = trace ?: return
-        if (!layer.isAttachedToWindow) return
-        val entry = (android.os.SystemClock.elapsedRealtime() - started).toString() + " " + line
-        if (pending.isEmpty()) display.postDelayed(save, 750)
-        pending.add(entry)
-        if (pending.size > 120) pending.removeAt(0)
-        recent.addLast(line)
-        while (recent.size > 4) recent.removeFirst()
-        display.text = recent.joinToString("\n")
-    }
     init {
         banner.onDismissed = ::refreshTools
         ink.onChange = ::refreshTools
-        ink.report = ::record
         pointer.connecting()
         val wakeFlag = if (keepAwake) FLAG_KEEP_SCREEN_ON else 0
         wm.addView(layer, layout(MATCH_PARENT, MATCH_PARENT, FLAG_NOT_TOUCHABLE or wakeFlag))
     }
-
-    // A label inside the existing non-touchable window, independent of the edit toolbar.
-    private val speedBadge by lazy {
-        TextView(ax).apply {
-            textSize = 11f
-            setTextColor(0xffffdd9a.toInt())
-            setBackgroundColor(0xea17181d.toInt())
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            layer.addView(this, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
-                Gravity.TOP or Gravity.END).apply { setMargins(0, topInset+dp(3), dp(6), 0) })
-        }
-    }
-    fun speed(label: String) { speedBadge.text = label }
 
     fun connected(voice: Boolean) {
         if (voice) pointer.greet() else pointer.finishConnecting()
@@ -231,21 +183,18 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         // Never clear selection out from under a pending edit or use a delayed event.
         if (!clearOnScroll || !ink.hasMarks || ink.selecting || at <= lastMarkAt) return
         ink.clear()
-        record("ink cleared on scroll")
     }
 
     fun draw(params: JSONObject, width: Int, height: Int): Boolean {
         if (!layer.isAttachedToWindow) return false
         if (params.optBoolean("clear")) {
             clearAnnotations()
-            record("cleared by command")
             return true
         }
         return ink.add(params, width, height).also {
             if (it) {
                 pointer.dismissGreeting()
                 lastMarkAt = android.os.SystemClock.uptimeMillis()
-                if (!params.has("inkOp")) record(if (params.has("text")) "ink caption" else "ink stroke")
             }
         }
     }
@@ -293,10 +242,6 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     }
 
     override fun close() {
-        if (trace != null) {
-            trace.removeCallbacks(save)
-            if (pending.isNotEmpty()) save.run()
-        }
         targetChanged(false)
         if (layer.parent != null) wm.removeViewImmediate(layer)
     }

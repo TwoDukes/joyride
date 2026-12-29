@@ -10,8 +10,8 @@ android {
         applicationId = "inc.fun.joyride"
         minSdk = 33
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.1.18"
+        versionCode = 47
+        versionName = "1.0.0"
         ndk { abiFilters += "arm64-v8a" }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -24,15 +24,14 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    // Release signing is managed outside the public project.
+    // Sign the release APK separately, outside the source checkout.
     buildTypes {
         release {
-            applicationIdSuffix = ".diagpersonal"
-            versionNameSuffix = "-diag5.5.7"
+            applicationIdSuffix = ".community"
             isDebuggable = false
         }
         debug {
-            applicationIdSuffix = ".diagpersonal.dev"
+            applicationIdSuffix = ".community.dev"
             versionNameSuffix = "-dev"
         }
     }

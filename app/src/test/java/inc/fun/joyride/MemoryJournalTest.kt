@@ -214,4 +214,97 @@ class MemoryJournalTest {
         repeat(100) { c.event(it+3L,"SAVED",it+132L) }
         assertTrue(c.summary().contains("Memory checkpoint matched r131 · 100 save receipts"))
     }
+    @Test fun restoreLargePagedHistoryWithOldAndNewRecords() {
+        val initial=MemoryState.empty()
+        val s=initial.getJSONObject("snapshot").put("revision",14739)
+        repeat(34000){ s.getJSONArray("items").put(item(it,170)) }
+        checkpoint=encode(initial)
+        assertTrue(checkpoint.size>8*1024*1024)
+        val pages=arrayOfNulls<ByteArray>(MemoryJournal.PAGES)
+        var full=0
+        fun restore():MemoryState {
+            val journal=MemoryJournal(MemoryJournal.PAGES) { data,_,_,_ ->
+                pages[data.getInt("page")]=encode(data)
+            }
+            return MemoryState(decode(checkpoint),journal) { record ->
+                full++
+                checkpoint=encode(record)
+                pages.fill(null)
+            }.also { it.recoverPages(pages.map { data -> data?.let(::decode) }) }
+        }
+        var state=restore()
+        state.begin()
+        repeat(380) { i ->
+            assertEquals("committed",state.process(update(14739+i,item(34000+i))).getString("outcome"))
+        }
+        assertEquals(1,full)
+        assertEquals(3,pages.count { it!=null })
+        val middle=pages[1]!!
+        pages[1]=null
+        assertThrows(IllegalArgumentException::class.java){ restore() }
+        pages[1]=pages[0]
+        assertThrows(IllegalArgumentException::class.java){ restore() }
+        pages[1]=middle
+        state=restore()
+        assertEquals(15119L,state.revision)
+        val offer=state.begin().getJSONObject("state_snapshot")
+        assertEquals(34380,offer.getJSONArray("items").length())
+        assertEquals("item-34379",offer.getJSONArray("items").getJSONObject(34379).getString("id"))
+        assertEquals(2,full)
+        assertTrue(pages.all {it==null})
+        assertEquals("committed",state.process(update(15119,null)).getString("outcome"))
+        assertEquals(15120L,restore().revision)
+    }
+
+    @Test fun failedRotationAndCheckpointCleanup() {
+        val pages=arrayOfNulls<JSONObject>(2)
+        var block=true
+        val journal=MemoryJournal(2) { data,_,_,_ ->
+            val slot=data.getInt("page")
+            if(block && slot==1) throw VaultFailure(MemoryIssue.WRITE)
+            pages[slot]=data
+        }
+        val state=MemoryState(decode(checkpoint),journal) { checkpoint=encode(it) }
+        state.begin()
+        assertEquals("committed",state.process(update(0,item(0,60000))).getString("outcome"))
+        assertEquals("rejected",state.process(update(1,item(1,60000))).getString("outcome"))
+        assertEquals(1L,state.revision)
+        block=false
+        assertEquals("committed",state.process(update(1,item(1,60000))).getString("outcome"))
+        val old=JSONObject(pages[0].toString()).apply { remove("page") }
+        fun replay()=MemoryState(decode(checkpoint)) {}.apply { recoverPages(listOf(old,pages[1])) }
+        assertEquals(2L,replay().revision)
+        assertEquals("committed",state.process(update(2,item(2,60000))).getString("outcome"))
+        assertEquals(3L,replay().revision)
+    }
+    @Test fun freshStartAndTestsNeverUseTheVault() {
+        for(enabled in listOf(false,true)) for(voice in listOf(false,true))
+            for(fastest in listOf(false,true)) for(probe in 0..5) for(fresh in listOf(false,true)) {
+                val allowed=listOf(enabled,voice,fastest,probe,fresh)==listOf(true,true,false,0,false)
+                assertEquals(allowed,MemoryVault.include(enabled,voice,fastest,probe,fresh))
+            }
+    }
+
+    @Test fun sixThousandSmallSavesRotateAndRecoverAfterTwoCheckpoints() {
+        val pages=arrayOfNulls<JSONObject>(MemoryJournal.PAGES)
+        val journal=MemoryJournal(MemoryJournal.PAGES) { data,_,_,_ ->
+            pages[data.getInt("page")]=data
+        }
+        var checkpoints=0
+        val state=MemoryState(MemoryState.empty(),journal) { full ->
+            checkpoints++
+            checkpoint=encode(full)
+            pages.fill(null)
+        }
+        state.begin()
+        repeat(6000) { i ->
+            assertEquals("committed",state.process(update(i)).getString("outcome"))
+        }
+        assertEquals(3,checkpoints) // initial offer and two rotations
+        val replay=MemoryState(decode(checkpoint)) { fail("recovery must be read-only") }
+        replay.recoverPages(pages.toList())
+        assertEquals(6000L,replay.revision)
+        assertEquals(state.usage,replay.usage)
+        assertEquals(6000,replay.usage.items)
+    }
 }

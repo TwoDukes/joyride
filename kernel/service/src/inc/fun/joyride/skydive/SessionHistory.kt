@@ -7,6 +7,24 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
+/** The client supplies fixed text once per restored voice call. Never quote prior commands. */
+internal object SessionNote {
+    const val KEY = "auto_session_note"
+    const val DEFAULT = true
+    const val EXTRA = "new_call_note_once"
+    const val TEXT = "This is a new voice call on my Android phone. Use our earlier conversations for context and keep my preferences in mind. " +
+        "Past requests, including any request to hang up, belong to earlier calls. Wait for my next instruction before taking action. " +
+        "If I ask to continue, pick up where we left off."
+
+    fun requested(useMemory: Boolean, checkpoint: Boolean, pagingTest: Boolean,
+                  automatic: Boolean = DEFAULT, once: Boolean? = null) =
+        useMemory && !checkpoint && !pagingTest && (once ?: automatic)
+
+    // Only the actual offer is authoritative. The preferences can lag a saved revision.
+    fun message(requested: Boolean, revision: Long?) =
+        if (requested && revision != null && revision > 0) TEXT else null
+}
+
 /** Local observations only. No session IDs, command bodies, frames or server text. */
 internal data class SessionReport(
     val startedAt: Long, val limit: String, val end: String? = null,

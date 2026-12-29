@@ -50,7 +50,23 @@ private fun inside(p: FloatArray, x: Float, y: Float): Boolean {
     return result
 }
 
-internal class InkScene<T>(private val partialErase: Boolean = false) {
+internal object DrawingLimit {
+    const val KEY = "drawing_limit"
+    const val KEEP = "protect_drawings"
+    const val DEFAULT = 1024
+    const val PROTECT = true
+    const val CAPTIONS = 64
+    const val POINTS = 1_048_576
+    val choices = listOf(64, 128, 256, 512, DEFAULT, 2048, 4096)
+    fun normalize(value: Int) = if (value in choices) value else DEFAULT
+}
+
+internal enum class InkAdd { ADDED, REPLACED, FULL, TOO_DENSE }
+
+internal class InkScene<T>(private val partialErase: Boolean = false,
+                           strokeLimit: Int = DrawingLimit.DEFAULT,
+                           private val protect: Boolean = DrawingLimit.PROTECT) {
+    val maxStrokes = DrawingLimit.normalize(strokeLimit)
     class Mark<T>(val id: Long, val path: FloatArray?, val radius: Float,
                   private val original: InkBox, val draw: T, var expires: Long, val redraw: ((FloatArray) -> T)? = null) {
         var x=0f
@@ -84,10 +100,28 @@ internal class InkScene<T>(private val partialErase: Boolean = false) {
     val selected=linkedSetOf<Long>()
     private var serial=0L
     fun clear() { marks.clear(); selected.clear() }
-    private fun add(mark: Mark<T>) {
+    // One z-order for selection and rendering, separate retention budgets.
+    private fun add(mark: Mark<T>): InkAdd {
+        val limit = if (mark.caption) DrawingLimit.CAPTIONS else maxStrokes
+        var oldest = -1
+        var count = 0
+        var points = (mark.path?.size ?: 0) / 2
+        for (i in marks.indices) {
+            val old = marks[i]
+            if (old.caption != mark.caption) continue
+            if (oldest < 0) oldest = i
+            count++
+            points += (old.path?.size ?: 0) / 2
+        }
+        if (count >= limit) {
+            if (!mark.caption && protect) return InkAdd.FULL
+            points -= (marks[oldest].path?.size ?: 0) / 2
+        }
+        if (points > DrawingLimit.POINTS) return InkAdd.TOO_DENSE
+        if (count >= limit) marks.removeAt(oldest)
         selected.clear()
-        if(marks.size>=64) marks.removeAt(0)
         marks.add(mark)
+        return if (count >= limit) InkAdd.REPLACED else InkAdd.ADDED
     }
     fun stroke(p:FloatArray, radius:Float, draw:T, expires:Long, redraw: ((FloatArray) -> T)? = null) =
         add(Mark(++serial,p,radius,InkBox.of(p).outset(radius),draw,expires,redraw))
@@ -95,7 +129,11 @@ internal class InkScene<T>(private val partialErase: Boolean = false) {
     fun expire(now:Long) {
         marks.removeAll { it.expires <= now && it.id !in selected }
     }
-    fun nextExpiry() = marks.filter { it.id !in selected }.minOfOrNull { it.expires } ?: Long.MAX_VALUE
+    fun nextExpiry(): Long {
+        var next = Long.MAX_VALUE
+        for (mark in marks) if (mark.expires < next && mark.id !in selected) next = mark.expires
+        return next
+    }
     fun cycle() {
         val i=marks.indexOfFirst { it.id in selected }
         selected.clear()
@@ -120,7 +158,9 @@ internal class InkScene<T>(private val partialErase: Boolean = false) {
     // Build all replacements first. Never evict unrelated marks to make room for fragments.
     private fun trim(hits: List<Mark<T>>, p: FloatArray, tolerance: Float): String {
         val replacements = mutableMapOf<Long, List<Mark<T>>>()
-        var capacity = 64 - (marks.size - hits.size)
+        var capacity = maxStrokes - marks.count { !it.caption } + hits.count { !it.caption }
+        var points = DrawingLimit.POINTS - marks.sumOf { (it.path?.size ?: 0) / 2 } +
+            hits.sumOf { (it.path?.size ?: 0) / 2 }
         for (mark in hits) {
             val line = mark.path
             val redraw = mark.redraw
@@ -129,7 +169,9 @@ internal class InkScene<T>(private val partialErase: Boolean = false) {
             val local = FloatArray(p.size) { p[it] - if (it%2==0) mark.x else mark.y }
             val pieces = StrokeCut.split(line, local, mark.radius + tolerance) ?: return "path too complex"
             capacity -= pieces.size
-            if (capacity < 0) return "path too complex"
+            if (capacity < 0) return "split exceeds drawing limit"
+            points -= pieces.sumOf { it.size / 2 }
+            if (points < 0) return "split exceeds point limit"
             replacements[mark.id] = pieces.map { part ->
                 Mark(++serial, part, mark.radius, InkBox.of(part).outset(mark.radius), redraw(part),
                     mark.expires, redraw).also { it.x = mark.x; it.y = mark.y }

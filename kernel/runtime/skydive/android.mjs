@@ -86,7 +86,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
   const rpc = (method, params) => call('cua.call', {method, params:{...params, app}}, sessionId, threadId);
   let stopped, reading = false, acting = false, cursor, frame, stream_id, showCursor, foreground, wheel;
   let drag, edit, sleeping, modifierTimer, modifiers = [];
-  let liveVoice = false, ink = false, insetScroll = false;
+  let liveVoice = false, ink = false, insetScroll = false, pairTaps = false, rapid = false;
   let sequence = -1, refresh, inputEpoch = 0, lastStamp = -1, resample = false;
   const pictures = new Map();
   function endDrag() {
@@ -122,6 +122,10 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     showCursor = state.cursor === true;
     foreground = state.foreground === true;
     liveVoice = foreground && state.live_voice === true;
+    rapid = liveVoice && state.rapidInput === true;
+    if (rapid) traceGesture('rapid: enabled');
+    pairTaps = liveVoice && !rapid && state.pairTaps === true;
+    if (pairTaps) traceGesture('split tap: enabled');
     ink = foreground && state.ink === true;
     insetScroll = foreground && state.inset === true;
     wheel = !foreground && state.wheel === true;
@@ -262,7 +266,8 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     finally { sleeping = undefined; }
     return !signal.aborted;
   }
-  async function dispatch(body, command_id, input_video_capture_ntp_ms, tap) {
+  async function dispatch(body, command_id, input_video_capture_ntp_ms, tap, burstStart) {
+    const fast = rapid && burstStart !== undefined;
     if (stopped) return {interrupted:true};
     const source = {command_id, input_video_capture_ntp_ms};
     // Relative sleep never changes the active picture or extends the hold
@@ -279,6 +284,33 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
         return {tap:{...tap, paused:true}};
       return {};
     }
+    // A fresh click is still required to open a burst. Keep the original
+    // window, cursor and receipt private. Moves cannot renew the deadline.
+    if (fast && tap?.stamp === input_video_capture_ntp_ms) {
+      const click = body.type === 'computer.click';
+      if (!click && body.type !== 'computer.move') return {interrupted:true};
+      const decoded = desktopCommand(body, cursor, frame);
+      const age = Date.now() - tap.at;
+      if (age < 0 || age > timing.input.doubleTapLimitMs) {
+        traceGesture('rapid: idle timeout');
+        return {interrupted:true};
+      }
+      if (click && age < 40 && !await pause(40 - age)) return {interrupted:true};
+      const now = Date.now();
+      if (stopped || now < burstStart || now - burstStart > 1200 ||
+          now < tap.at || now - tap.at > timing.input.doubleTapLimitMs ||
+          tap.revision !== events.revision || tap.picture.input_window !== frame.input_window ||
+          tap.origin !== cursor || drag || modifiers.length) {
+        traceGesture('rapid: target or deadline changed');
+        return {interrupted:true};
+      }
+      const result = await execute({...decoded, ...source}, undefined, undefined, tap.picture);
+      if (!result.interrupted && tap.revision === events.revision) {
+        result.tap = {...tap, origin:cursor, at:click ? Date.now() : tap.at, paused:click ? false : tap.paused};
+        traceGesture(click ? 'rapid: click completed' : 'rapid: moved');
+      }
+      return result;
+    }
     // Keep the spent picture private to the second half of this gesture. Never
     // put it back in pictures, even when the peer inserts a short sleep.
     const left = foreground && body.type === 'computer.click' && body.button === 'left';
@@ -288,7 +320,14 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
       if (age < 0 || age > timing.input.doubleTapLimitMs) return {interrupted:true};
       const remaining = timing.input.doubleTapGapMs - age;
       if (remaining > 0 && !await pause(remaining)) return {interrupted:true};
-      const elapsed = Date.now() - tap.at;
+      const now = Date.now();
+      // Count the original Android dispatch against the split-pair deadline too.
+      if (tap.splitStart !== undefined && (now < tap.splitStart ||
+          now - tap.splitStart > timing.input.doubleTapLimitMs)) {
+        traceGesture('split tap: deadline');
+        return {interrupted:true};
+      }
+      const elapsed = now - tap.at;
       if (elapsed < 0 || elapsed > timing.input.doubleTapLimitMs || tap.revision !== events.revision ||
           tap.picture.input_window !== frame.input_window || tap.origin !== cursor || stopped)
         return {interrupted:true};
@@ -390,7 +429,7 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     }
     const decoded = desktopCommand(body, cursor, frame);
     if (decoded.noop) return decoded;
-    if (left) {
+    if (left || (fast && body.type === 'computer.click' && body.button === 'right')) {
       const picture = pictures.get(input_video_capture_ntp_ms);
       const revision = events.revision;
       const result = await execute({...decoded, ...source});
@@ -415,6 +454,9 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
       const reason = kind === 'computer.ink' ?
         (error.message === 'Unsupported ink' && ['eraser','selection'].includes(args[0].tool)
           ? args[0].tool : inkReasons.get(error.message) ?? 'state')
+        : kind === 'computer.click'
+        ? (args[0].x !== undefined || args[0].y !== undefined ? 'coordinates' :
+           !['left','right'].includes(args[0].button) ? 'button' : 'state')
         : kind === 'computer.scroll'
         ? (error.message === 'Invalid scroll distance' ? 'distance' : 'fields')
         : kind === 'computer.hotkey' && ['spotlight','copy','paste','select_all','back'].includes(name) ? name : '';
@@ -454,7 +496,8 @@ export async function openSkydive(app, call, signal, task, onFailure, retainDisp
     pictures.clear();
     inputEpoch++;
     resample = true;
-  } : undefined, () => drag ? 'held' : modifiers.length ? 'editing' : undefined);
+  } : undefined, () => drag ? 'held' : modifiers.length ? 'editing' : undefined,
+    pairTaps ? timing.input.doubleTapLimitMs : 0, rapid);
   async function receive(event, report, skip = false) {
     active();
     try { return await events.receive(event, report, skip); }

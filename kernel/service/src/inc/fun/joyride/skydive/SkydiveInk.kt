@@ -7,6 +7,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.view.View
+import android.widget.Toast
 import org.json.JSONObject
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -15,8 +16,19 @@ import kotlin.math.roundToInt
 internal class SkydiveInk(context: Context) : View(context) {
     private val d = resources.displayMetrics.density
     private val safeTop = 44 * d
-    private val prefs = context.getSharedPreferences("gesture_diag", Context.MODE_PRIVATE)
-    private val scene = InkScene<(Canvas) -> Unit>(prefs.getBoolean("partial_erase", false))
+    private val prefs = context.getSharedPreferences("controls", Context.MODE_PRIVATE)
+    private val scene = InkScene<(Canvas) -> Unit>(
+        prefs.getBoolean("partial_erase", false),
+        prefs.getInt(DrawingLimit.KEY, DrawingLimit.DEFAULT),
+        prefs.getBoolean(DrawingLimit.KEEP, DrawingLimit.PROTECT)
+    )
+    private var warnedAt = -10000L
+    private fun warnFull(message: String) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - warnedAt < 10000L) return
+        warnedAt = now
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
     private val textMs = prefs.getInt("caption_seconds", 5) * 1000L
     private val penMs = prefs.getInt("stroke_seconds", 0) * 1000L
     private val area get() = InkBox(0f,safeTop,width.toFloat(),height.toFloat())
@@ -44,6 +56,7 @@ internal class SkydiveInk(context: Context) : View(context) {
         onChange()
     }
     private fun renewSelection() {
+        if (!selecting) return
         scene.marks.filter { it.id in scene.selected }.forEach { it.expires = deadline(it.caption) }
     }
     fun clear() {
@@ -89,6 +102,10 @@ internal class SkydiveInk(context: Context) : View(context) {
             val result = scene.edit(op,pixels,maxOf(5*d,thickness/2),area)
             report("ink " + result)
             refresh()
+            if (result == "split exceeds drawing limit" || result == "split exceeds point limit") {
+                warnFull("No room to split this stroke. Erase a whole stroke first.")
+                return false
+            }
             return result !in setOf("path too complex","move miss","erased 0","removed 0","selected 0")
         }
         val text = params.optString("text")
@@ -107,8 +124,22 @@ internal class SkydiveInk(context: Context) : View(context) {
         if (text.isEmpty()) {
             if ((1 until pixels.size step 2).all { pixels[it] + thickness/2 <= safeTop }) return false
             renewSelection()
-            scene.stroke(pixels, thickness/2, pen(pixels, color, thickness), deadline(false)) { piece ->
+            val added = scene.stroke(pixels, thickness/2, pen(pixels, color, thickness), deadline(false)) { piece ->
                 pen(piece, color, thickness)
+            }
+            when (added) {
+                InkAdd.FULL -> {
+                    report("ink drawing limit ${scene.maxStrokes} · kept existing strokes")
+                    warnFull("Drawing limit reached. Erase a stroke to make room.")
+                    return false
+                }
+                InkAdd.TOO_DENSE -> {
+                    report("ink point limit reached")
+                    warnFull("Drawing too detailed. Erase some strokes to make room.")
+                    return false
+                }
+                InkAdd.REPLACED -> report("ink drawing limit ${scene.maxStrokes} · replaced oldest stroke")
+                InkAdd.ADDED -> Unit
             }
         } else {
             if (pixels.size != 2 || text.isBlank() || text.length > 8192) return false
@@ -168,23 +199,29 @@ internal class SkydiveInk(context: Context) : View(context) {
         bubble.fit(lines.lineCount, h)
         bubble.setBounds(left, top, left + w, top + h)
         val rect = InkBox(left.toFloat(),top.toFloat(),(left+w).toFloat(),(top+h).toFloat())
-        scene.caption(rect, { canvas ->
+        val added = scene.caption(rect, { canvas ->
             bubble.draw(canvas)
             canvas.save()
             canvas.translate((left + bubble.side).toFloat(), (top + bubble.top).toFloat())
             lines.draw(canvas)
             canvas.restore()
         }, deadline(true))
+        if (added == InkAdd.REPLACED) report("ink caption limit · replaced oldest caption")
     }
 
     override fun onDraw(canvas: Canvas) {
         canvas.clipRect(0f, safeTop, width.toFloat(), height.toFloat())
         for (mark in scene.marks) {
+            if (!mark.caption && mark.x == 0f && mark.y == 0f) {
+                mark.draw(canvas)
+                continue
+            }
             canvas.save()
             canvas.translate(mark.x,mark.y)
             mark.draw(canvas)
             canvas.restore()
         }
+        if (!selecting) return
         for (mark in scene.marks) if (mark.id in scene.selected) {
             val b = mark.box.outset(4*d)
             canvas.drawRoundRect(b.l,b.t,b.r,b.b,5*d,5*d,border)
